@@ -1,4 +1,4 @@
-name: Build Custom YTM (ARM64 Release & Debug)
+name: Build Custom YTM (Release APKs)
 
 on:
   # ১. আপনি নিজে থেকে ম্যানুয়ালি রান করার জন্য
@@ -17,7 +17,7 @@ permissions:
   contents: write
 
 jobs:
-  build-arm64:
+  build-release:
     runs-on: ubuntu-latest
 
     steps:
@@ -154,7 +154,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # ── ধাপ ৪: Keystore (সিক্রেট না থাকলে অটোমেটিক টেম্পোরারি সিগনেচার বানাবে) ──
+      # ── ধাপ ৪: স্থায়ী Keystore সেটআপ ──
       - name: Setup Release Keystore
         run: |
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
@@ -191,29 +191,23 @@ jobs:
           VERSION_NAME=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
           echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
-      # ── ধাপ ৭: শুধু ARM64-v8a Release এবং Debug APK বিল্ড করা ──
-      - name: Build ARM64 Release APK
+      # ── ধাপ ৭: শুধু Release APK বিল্ড করা (arm64-v8a, armeabi-v7a, universal) ──
+      - name: Build Release APKs
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease \
             -Ppixelmusic.enableAbiSplits=true \
-            -Ppixelmusic.onlyArm64=true \
             -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} \
             -PIS_RELEASE_BUILD=true
 
-      - name: Build ARM64 Debug APK
-        run: |
-          ./gradlew :app:assembleDebug \
-            -Ppixelmusic.enableAbiSplits=true \
-            -Ppixelmusic.onlyArm64=true \
-            -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }}
-
-      # ── ধাপ ৮: APK দুটি ডাউনলোডের জন্য আপলোড করা ──
-      - name: Upload Release & Debug APKs
+      # ── ধাপ ৮: শুধু আপনার দরকারি ৩টি APK আপলোড করা ──
+      - name: Upload 3 Release APKs
         uses: actions/upload-artifact@v4
         with:
-          name: YTM-ARM64-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
+          name: YTM-Release-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk
+            app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+            app/build/outputs/apk/release/app-universal-release.apk
+          if-no-files-found: error
           retention-days: 7
