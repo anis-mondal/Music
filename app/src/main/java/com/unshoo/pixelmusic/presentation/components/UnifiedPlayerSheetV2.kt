@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -49,11 +50,13 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.media3.common.util.UnstableApi
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -84,11 +87,13 @@ import com.unshoo.pixelmusic.presentation.components.scoped.rememberSheetInterac
 import com.unshoo.pixelmusic.presentation.components.scoped.rememberSheetModalOverlayController
 import com.unshoo.pixelmusic.presentation.components.scoped.rememberSheetOverlayState
 import com.unshoo.pixelmusic.presentation.components.scoped.rememberSheetThemeState
+import com.unshoo.pixelmusic.presentation.components.scoped.resolvePlayerSheetBackgroundColor
 import com.unshoo.pixelmusic.presentation.components.scoped.rememberSheetVisualState
 import com.unshoo.pixelmusic.presentation.viewmodel.PlayerSheetState
 import com.unshoo.pixelmusic.presentation.viewmodel.PlayerViewModel
 import com.unshoo.pixelmusic.presentation.viewmodel.StablePlayerState
 import com.unshoo.pixelmusic.ui.theme.LocalPixelMusicDarkTheme
+import com.unshoo.pixelmusic.ui.theme.findActivity
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -547,7 +552,19 @@ fun UnifiedPlayerSheetV2(
     val themedAlbumArtUri by playerViewModel.currentThemedAlbumArtUri.collectAsStateWithLifecycle()
     val isDarkTheme = LocalPixelMusicDarkTheme.current
     val currentSong = infrequentPlayerState.currentSong
-    
+    val useExpressiveLayout by rememberBooleanPreference(
+        context = context,
+        key = UiEffectPreferenceKeys.NOW_PLAYING_EXPRESSIVE_LAYOUT,
+        default = false
+    )
+    val useKineticLayout by rememberBooleanPreference(
+        context = context,
+        key = UiEffectPreferenceKeys.NOW_PLAYING_KINETIC_LAYOUT,
+        default = false
+    )
+    val isNowPlayingBlurEnabled = playerConfig.useBlurEffects && playerConfig.nowPlayingBlurEnabled
+    val isExpressivePlayerLayout = useExpressiveLayout && !useKineticLayout
+
     val colorPalette by playerViewModel.colorPalette.collectAsStateWithLifecycle()
 
     val sheetThemeState = rememberSheetThemeState(
@@ -558,16 +575,37 @@ fun UnifiedPlayerSheetV2(
         themedAlbumArtUri = themedAlbumArtUri,
         preparingSongId = preparingSongId,
         systemColorScheme = MaterialTheme.colorScheme,
-        colorPalette = colorPalette
+        colorPalette = colorPalette,
+        isNowPlayingBlurEnabled = isNowPlayingBlurEnabled,
+        isExpressivePlayerLayout = isExpressivePlayerLayout
     )
     val albumColorScheme = sheetThemeState.albumColorScheme
     val miniPlayerScheme = sheetThemeState.miniPlayerScheme
+    val isDarkForMini = sheetThemeState.isDarkForMini
+    val isDarkForFull = sheetThemeState.isDarkForFull
 
+    val statusBarView = LocalView.current
+    val forceLightStatusIconsForDarkPlayer =
+        currentSheetContentState == PlayerSheetState.EXPANDED &&
+            isDarkForFull &&
+            !isDarkTheme
+    DisposableEffect(forceLightStatusIconsForDarkPlayer, isDarkTheme, statusBarView) {
+        val window = statusBarView.context.findActivity()?.window
+        if (!forceLightStatusIconsForDarkPlayer || window == null) {
+            return@DisposableEffect onDispose { }
+        }
+        val controller = WindowCompat.getInsetsController(window, statusBarView)
+        controller.isAppearanceLightStatusBars = false
+        onDispose {
+            controller.isAppearanceLightStatusBars = !isDarkTheme
+        }
+    }
 
     val isPreparingPlayback = sheetThemeState.isPreparingPlayback
     val miniReadyAlpha = sheetThemeState.miniReadyAlpha
     val miniAppearScale = sheetThemeState.miniAppearScale
     val playerAreaBackground = sheetThemeState.playerAreaBackground
+    val fullPlayerAreaBackground = sheetThemeState.fullPlayerAreaBackground
     // Elevation is only visible in the mini/collapsed state (expansion < 0.18).
     // miniReadyAlpha fades the shadow in during the initial song-appear animation.
     // Elevation is computed in the draw phase (graphicsLayer below). It used to be a
@@ -700,11 +738,16 @@ fun UnifiedPlayerSheetV2(
                                 shape = sheetInteractionState.playerShadowShape
                                 clip = false
                             }
-                            .background(
-                                color = playerAreaBackground,
-                                shape = sheetInteractionState.playerShadowShape
-                            )
                             .clip(sheetInteractionState.playerShadowShape)
+                            .drawBehind {
+                                drawRect(
+                                    color = resolvePlayerSheetBackgroundColor(
+                                        miniContainerColor = playerAreaBackground,
+                                        fullContainerColor = fullPlayerAreaBackground,
+                                        expansionFraction = playerContentExpansionFraction.value
+                                    )
+                                )
+                            }
                             .semantics {
                                 contentDescription = playerSheetSemanticsDescription
                             }
@@ -724,7 +767,7 @@ fun UnifiedPlayerSheetV2(
                             FullPlayerAtmosphereBackground(
                                 currentSong = infrequentPlayerState.currentSong,
                                 albumColorScheme = albumColorScheme,
-                                isDarkTheme = isDarkTheme,
+                                isDarkTheme = isDarkForFull,
                                 expansionFractionProvider = { playerContentExpansionFraction.value },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -733,12 +776,14 @@ fun UnifiedPlayerSheetV2(
                         UnifiedPlayerMiniAndFullLayers(
                             currentSong = infrequentPlayerState.currentSong,
                             miniPlayerScheme = miniPlayerScheme,
+                            isDarkForMini = isDarkForMini,
                             overallSheetTopCornerRadiusProvider = overallSheetTopCornerRadiusProvider,
                             infrequentPlayerState = infrequentPlayerState,
                             isCastConnecting = isCastConnecting,
                             isPreparingPlayback = isPreparingPlayback,
                             playerContentExpansionFraction = playerContentExpansionFraction,
                             albumColorScheme = albumColorScheme,
+                            isDarkForFull = isDarkForFull,
                             bottomSheetOpenFraction = bottomSheetOpenFraction,
                             fullPlayerVisualState = fullPlayerVisualState,
                             containerHeight = containerHeight,
@@ -765,6 +810,7 @@ fun UnifiedPlayerSheetV2(
                     currentSong = infrequentPlayerState.currentSong,
                     containerHeight = containerHeight,
                     albumColorScheme = albumColorScheme,
+                    isDarkForFull = isDarkForFull,
                     currentQueueSourceName = currentQueueSourceName,
                     infrequentPlayerState = infrequentPlayerState,
                     carouselStyle = carouselStyle,
@@ -802,6 +848,7 @@ fun UnifiedPlayerSheetV2(
                 shouldRenderHost = shouldRenderQueueHost,
                 isQueueTelemetryActive = isQueueTelemetryActive,
                 albumColorScheme = albumColorScheme,
+                isDarkForFull = isDarkForFull,
                 queueScrimAlpha = queueScrimAlpha,
                 showQueueSheet = showQueueSheet,
                 queueHiddenOffsetPx = queueHiddenOffsetPx,
@@ -830,6 +877,7 @@ fun UnifiedPlayerSheetV2(
         showCastSheet = castSheetState.showCastSheet,
         internalIsKeyboardVisible = internalIsKeyboardVisible,
         albumColorScheme = albumColorScheme,
+        isDarkForFull = isDarkForFull,
         playerViewModel = playerViewModel,
         onDismiss = castSheetState.dismissCastSheet,
         onExpansionChanged = castSheetState.onCastExpansionChanged

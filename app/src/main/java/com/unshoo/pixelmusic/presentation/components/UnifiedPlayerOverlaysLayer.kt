@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import com.unshoo.pixelmusic.ui.theme.LocalPixelMusicDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -285,6 +286,7 @@ internal fun UnifiedPlayerQueueAndSongInfoHost(
     shouldRenderHost: Boolean,
     isQueueTelemetryActive: Boolean,
     albumColorScheme: ColorScheme,
+    isDarkForFull: Boolean,
     queueScrimAlpha: Float,
     showQueueSheet: Boolean,
     queueHiddenOffsetPx: Float,
@@ -343,7 +345,8 @@ internal fun UnifiedPlayerQueueAndSongInfoHost(
         }
 
     CompositionLocalProvider(
-        LocalMaterialTheme provides albumColorScheme
+        LocalMaterialTheme provides albumColorScheme,
+        LocalPixelMusicDarkTheme provides isDarkForFull
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             val onDismissQueueRequest = remember(onAnimateQueueSheet) { { onAnimateQueueSheet(false) } }
@@ -475,6 +478,7 @@ internal fun UnifiedPlayerCastLayer(
     showCastSheet: Boolean,
     internalIsKeyboardVisible: Boolean,
     albumColorScheme: ColorScheme,
+    isDarkForFull: Boolean,
     playerViewModel: PlayerViewModel,
     onDismiss: () -> Unit,
     onExpansionChanged: (Float) -> Unit
@@ -482,7 +486,8 @@ internal fun UnifiedPlayerCastLayer(
     if (!showCastSheet || internalIsKeyboardVisible) return
 
     CompositionLocalProvider(
-        LocalMaterialTheme provides albumColorScheme
+        LocalMaterialTheme provides albumColorScheme,
+        LocalPixelMusicDarkTheme provides isDarkForFull
     ) {
         MaterialTheme(
             colorScheme = LocalMaterialTheme.current,
