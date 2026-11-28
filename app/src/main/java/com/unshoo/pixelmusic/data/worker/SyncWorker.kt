@@ -1,0 +1,2338 @@
+package com.unshoo.pixelmusic.data.worker
+
+import android.app.ActivityManager
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.Context
+import android.media.MediaScannerConnection
+import android.os.Environment
+import android.os.Build
+import android.os.Trace
+import android.provider.MediaStore
+import android.util.Log
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.hilt.work.HiltWorker
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.WorkManager
+import com.unshoo.pixelmusic.data.remote.youtube.YoutubePlaylistDataSource
+import com.unshoo.pixelmusic.data.remote.youtube.YoutubeRequestHelper
+import unshoo.ianshulyadav.pixelmusic.innertube.YouTube
+import com.unshoo.pixelmusic.data.database.AlbumEntity
+import com.unshoo.pixelmusic.data.database.ArtistEntity
+import com.unshoo.pixelmusic.data.database.MusicDao
+import com.unshoo.pixelmusic.data.database.SongArtistCrossRef
+import com.unshoo.pixelmusic.data.database.SongEntity
+import com.unshoo.pixelmusic.data.database.SourceType
+import com.unshoo.pixelmusic.data.database.TelegramDao
+import com.unshoo.pixelmusic.data.database.TelegramSongEntity
+import com.unshoo.pixelmusic.data.database.FavoritesDao
+import com.unshoo.pixelmusic.data.database.FavoritesEntity
+import com.unshoo.pixelmusic.data.database.EngagementDao
+import com.unshoo.pixelmusic.data.database.resolveAlbumArtUri
+import com.unshoo.pixelmusic.data.database.serializeArtistRefs
+import com.unshoo.pixelmusic.data.model.ArtistRef
+import com.unshoo.pixelmusic.data.media.AudioMetadataReader
+import com.unshoo.pixelmusic.data.model.Song
+import com.unshoo.pixelmusic.data.preferences.UserPreferencesRepository
+import com.unshoo.pixelmusic.data.preferences.PlaylistPreferencesRepository
+import com.unshoo.pixelmusic.data.repository.LyricsRepository
+import com.unshoo.pixelmusic.utils.AlbumArtCacheManager
+import com.unshoo.pixelmusic.utils.AlbumArtUtils
+import com.unshoo.pixelmusic.utils.AudioMetaUtils.getAudioMetadata
+import com.unshoo.pixelmusic.utils.DirectoryRuleResolver
+import com.unshoo.pixelmusic.utils.LocalArtworkUri
+import com.unshoo.pixelmusic.utils.buildLocalAudioSelection
+import com.unshoo.pixelmusic.utils.normalizeMetadataTextOrEmpty
+import com.unshoo.pixelmusic.utils.splitArtistsByDelimiters
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedInject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.absoluteValue
+import com.unshoo.pixelmusic.utils.YouTubeIdUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+import timber.log.Timber
+
+enum class SyncMode {
+    INCREMENTAL,
+    FULL,
+    REBUILD,
+    MAINTENANCE
+}
+
+@HiltWorker
+class SyncWorker
+@AssistedInject
+constructor(
+        @Assisted appContext: Context,
+        @Assisted workerParams: WorkerParameters,
+        private val musicDao: MusicDao,
+        private val userPreferencesRepository: UserPreferencesRepository,
+        private val lyricsRepository: LyricsRepository,
+        private val telegramDao: TelegramDao,
+        private val playlistPreferencesRepository: PlaylistPreferencesRepository,
+        private val youtubeDatastoreRepository: com.unshoo.pixelmusic.data.remote.youtube.DatastoreRepository,
+        private val favoritesDao: FavoritesDao,
+        private val engagementDao: EngagementDao,
+        private val telegramRepository: com.unshoo.pixelmusic.data.telegram.TelegramRepository,
+        private val youTubeLibrarySyncManager: YouTubeLibrarySyncManager
+) : CoroutineWorker(appContext, workerParams) {
+
+    private val contentResolver: ContentResolver = appContext.contentResolver
+    // Use the broader low-end heuristic (RAM, cores, 60 Hz panel), not just the
+    // OEM low_ram flag, which most budget phones (e.g. 2 GB MediaTek devices) never set.
+    private val isLowRamDevice: Boolean =
+        com.unshoo.pixelmusic.utils.DevicePerformanceUtils.isLowEndDevice(appContext)
+    private var minSongDurationMs: Int = 10000
+    private var minTracksPerAlbum: Int = 1
+
+    override suspend fun doWork(): Result =
+            withContext(Dispatchers.IO) {
+                Trace.beginSection("SyncWorker.doWork")
+                try {
+                    val syncModeName =
+                            inputData.getString(INPUT_SYNC_MODE) ?: SyncMode.INCREMENTAL.name
+                    val syncMode = SyncMode.valueOf(syncModeName)
+                    val forceMetadata = inputData.getBoolean(INPUT_FORCE_METADATA, false)
+                    val shouldSyncYoutube = inputData.getBoolean(INPUT_SYNC_YOUTUBE, false) ||
+                            syncMode == SyncMode.FULL || syncMode == SyncMode.REBUILD
+                    var lastProgressUpdateAtMs = 0L
+                    suspend fun reportProgressThrottled(current: Int, total: Int, phaseOrdinal: Int) {
+                        val now = System.currentTimeMillis()
+                        val isTerminal = total > 0 && current >= total
+                        if (!isTerminal && now - lastProgressUpdateAtMs < 350L) return
+                        lastProgressUpdateAtMs = now
+                        setProgress(
+                            workDataOf(
+                                PROGRESS_CURRENT to current,
+                                PROGRESS_TOTAL to total,
+                                PROGRESS_PHASE to phaseOrdinal
+                            )
+                        )
+                    }
+
+                    if (syncMode == SyncMode.MAINTENANCE) {
+                        val totalSongs = runDeferredMaintenance(::reportProgressThrottled)
+                        return@withContext Result.success(
+                            workDataOf(OUTPUT_TOTAL_SONGS to totalSongs.toLong())
+                        )
+                    }
+
+                    Timber.tag(TAG)
+                        .i("Starting MediaStore synchronization (Mode: $syncMode, ForceMetadata: $forceMetadata)...")
+                    val startTime = System.currentTimeMillis()
+
+                    val artistDelimiters = userPreferencesRepository.artistDelimitersFlow.first()
+                    val artistWordDelimiters = userPreferencesRepository.artistWordDelimitersFlow.first()
+                    val extractArtistsFromTitle = userPreferencesRepository.extractArtistsFromTitleFlow.first()
+                    val groupByAlbumArtist =
+                            userPreferencesRepository.groupByAlbumArtistFlow.first()
+                    val rescanRequired =
+                            userPreferencesRepository.artistSettingsRescanRequiredFlow.first()
+                    val directoryRulesVersion =
+                        userPreferencesRepository.getDirectoryRulesVersion()
+                    val lastAppliedDirectoryRulesVersion =
+                        userPreferencesRepository.getLastAppliedDirectoryRulesVersion()
+                    val directoryRulesChanged =
+                        directoryRulesVersion != lastAppliedDirectoryRulesVersion
+
+                    // Feature: Directory Filtering
+                    val allowedDirs = userPreferencesRepository.allowedDirectoriesFlow.first()
+                    val blockedDirs = userPreferencesRepository.blockedDirectoriesFlow.first()
+                    val directoryResolver = DirectoryRuleResolver(allowedDirs, blockedDirs)
+                    
+                    var lastSyncTimestamp = userPreferencesRepository.getLastSyncTimestamp()
+
+                    // Smart Duration Filtering
+                    minSongDurationMs = userPreferencesRepository.getMinSongDuration()
+                    minTracksPerAlbum = userPreferencesRepository.minTracksPerAlbumFlow.first()
+
+                    Timber.tag(TAG)
+                        .d(
+                            "Artist delimiters=$artistDelimiters, groupByAlbumArtist=$groupByAlbumArtist, " +
+                                "rescanRequired=$rescanRequired, directoryRulesChanged=$directoryRulesChanged " +
+                                "(current=$directoryRulesVersion, applied=$lastAppliedDirectoryRulesVersion)"
+                        )
+
+                    // --- MEDIA SCAN PHASE ---
+                    // OPT #8: Filesystem walk cooldown.
+                    // triggerMediaScanForNewFiles() calls File.walkTopDown() on the external storage
+                    // root, which can touch thousands of inodes and cause noticeable I/O.
+                    // For INCREMENTAL syncs we skip it if we already ran within the last hour
+                    // (the MediaStore daemon itself picks up new files quickly via inotify).
+                    // FULL and REBUILD always run it unconditionally.
+                    // Media scan for un-indexed files is slow. Run only if forced, or once every 12 hours.
+                    val mediaScanCooldownMs = 12L * 60L * 60L * 1000L // 12 hours
+                    val timeSinceLastScan = System.currentTimeMillis() - lastSyncTimestamp
+                    val forceFilesystemScan = forceMetadata
+                    val shouldRunMediaScan = forceFilesystemScan || 
+                            syncMode == SyncMode.FULL ||
+                            syncMode == SyncMode.REBUILD ||
+                            lastSyncTimestamp <= 0L ||
+                            (timeSinceLastScan >= mediaScanCooldownMs)
+                    if (shouldRunMediaScan) {
+                        triggerMediaScanForNewFiles(directoryResolver)
+                    } else {
+                        Timber.tag(TAG).d(
+                            "Skipping filesystem walk — forceMetadata=$forceMetadata, lastSyncTimestamp=${lastSyncTimestamp}"
+                        )
+                    }
+
+                    val localMediaStoreSongIds = if (syncMode == SyncMode.REBUILD) {
+                        emptyList()
+                    } else {
+                        musicDao.getAllMediaStoreSongIds()
+                    }
+                    val isFreshInstall = localMediaStoreSongIds.isEmpty()
+                    var deletedSongIds = emptyList<Long>()
+
+                    if (localMediaStoreSongIds.isNotEmpty()) {
+                        val localSongIds = localMediaStoreSongIds.toHashSet()
+                        val mediaStoreIds = fetchMediaStoreIds(directoryResolver)
+                        deletedSongIds = (localSongIds - mediaStoreIds).toList()
+
+                        if (deletedSongIds.isNotEmpty()) {
+                            Timber.tag(TAG)
+                                .i("Found ${deletedSongIds.size} deleted songs. Removing from database...")
+                            val batchSize = 500
+                            deletedSongIds.chunked(batchSize).forEach { chunk ->
+                                musicDao.deleteSongsByIds(chunk.toList())
+                                musicDao.deleteCrossRefsBySongIds(chunk.toList())
+                            }
+                        } else {
+                            Timber.tag(TAG).d("No deleted songs found.")
+                        }
+                    }
+
+                    val fetchTimestamp =
+                            if (syncMode == SyncMode.INCREMENTAL &&
+                                            !rescanRequired &&
+                                            !directoryRulesChanged &&
+                                            !isFreshInstall
+                            ) {
+                                lastSyncTimestamp /
+                                        1000 // Convert to seconds for MediaStore comparison
+                            } else {
+                                0L
+                            }
+
+                    Timber.tag(TAG)
+                        .i("Fetching music from MediaStore (since: $fetchTimestamp seconds)...")
+
+                    // Larger progress batches reduce observer/UI invalidations while browsing during sync.
+                    val progressBatchSize = if (isLowRamDevice) 150 else 100
+
+                    val songsToInsert =
+                            fetchMusicFromMediaStore(
+                                    fetchTimestamp,
+                                    forceMetadata,
+                                    directoryResolver,
+                                    syncMode == SyncMode.REBUILD,
+                                    progressBatchSize
+                            ) { current, total, phaseOrdinal ->
+                                reportProgressThrottled(current, total, phaseOrdinal)
+                            }
+
+                    Timber.tag(TAG)
+                        .i("Fetched ${songsToInsert.size} new/modified songs from MediaStore.")
+
+                    // --- PROCESSING PHASE ---
+                    val anySongsFetched = songsToInsert.isNotEmpty()
+                    if (anySongsFetched) {
+
+                        val allExistingArtists =
+                                if (syncMode == SyncMode.REBUILD) {
+                                    emptyList()
+                                } else {
+                                    musicDao.getAllArtistsListRaw()
+                                }
+                        val allExistingAlbums =
+                                if (syncMode == SyncMode.REBUILD) {
+                                    emptyList()
+                                } else {
+                                    musicDao.getAllAlbumsList(emptyList(), false, 0)
+                                }
+
+                        val existingArtistMetadata =
+                                allExistingArtists.associate { it.id to (it.imageUrl to it.customImageUri) }
+                        
+                        // Load all existing artist IDs to ensure stability across incremental syncs
+                        val existingArtistIdMap = allExistingArtists.associate { it.name to it.id }.toMutableMap()
+                        val maxArtistId = musicDao.getMaxArtistId() ?: 0L
+
+                        Timber.tag(TAG)
+                            .i("Processing ${songsToInsert.size} songs for upsert. Hash: ${songsToInsert.hashCode()}")
+
+                        val (correctedSongs, albums, artists, crossRefs) =
+                                preProcessAndDeduplicateWithMultiArtist(
+                                        songs = songsToInsert,
+                                        artistDelimiters = artistDelimiters,
+                                        wordDelimiters = artistWordDelimiters,
+                                        extractFromTitle = extractArtistsFromTitle,
+                                        groupByAlbumArtist = groupByAlbumArtist,
+                                        existingArtistMetadata = existingArtistMetadata,
+                                        existingAlbums = allExistingAlbums,
+                                        existingArtistIdMap = existingArtistIdMap,
+                                        initialMaxArtistId = maxArtistId
+                                )
+
+                        // Use incrementalSyncMusicData for all modes except REBUILD
+                        // Even for FULL sync, we can just upsert the values
+                        if (syncMode == SyncMode.REBUILD) {
+                            // Keep clear + insert in one transaction to avoid partial clears
+                            // if this worker gets cancelled/replaced mid-rebuild.
+                            musicDao.rebuildMusicDataWithCrossRefs(
+                                    correctedSongs,
+                                    albums,
+                                    artists,
+                                    crossRefs
+                            )
+                        } else {
+                            // incrementalSyncMusicData handles upserts efficiently
+                            // processing deleted songs was already handled at the start
+                            musicDao.incrementalSyncMusicData(
+                                    songs = correctedSongs,
+                                    albums = albums,
+                                    artists = artists,
+                                    crossRefs = crossRefs,
+                                    deletedSongIds = emptyList() // Already handled
+                            )
+                        }
+
+                        // Clear the rescan required flag
+                        userPreferencesRepository.clearArtistSettingsRescanRequired()
+
+                        userPreferencesRepository.markDirectoryRulesVersionApplied(
+                            directoryRulesVersion
+                        )
+                    }
+
+                    // Always update last sync timestamp if we reached this point successfully,
+                    // even if no new songs were found in MediaStore. This prevents the sync
+                    // from being re-triggered on every app launch when the library is already up to date.
+                    userPreferencesRepository.setLastSyncTimestamp(System.currentTimeMillis())
+
+                    val endTime = System.currentTimeMillis()
+                    Timber.tag(TAG)
+                        .i("Synchronization finished successfully in ${endTime - startTime}ms.")
+
+                    // Count total songs for the output
+                    val totalSongs = musicDao.getSongCount().first()
+
+                    val deferMaintenance = inputData.getBoolean(INPUT_DEFER_MAINTENANCE, false)
+                    if (deferMaintenance) {
+                        enqueueDeferredMaintenance()
+                        return@withContext Result.success(
+                            workDataOf(OUTPUT_TOTAL_SONGS to totalSongs.toLong())
+                        )
+                    }
+
+                    val autoScanLrc = userPreferencesRepository.autoScanLrcFilesFlow.first()
+                    val lrcSongIds = if (forceMetadata || syncMode != SyncMode.INCREMENTAL) {
+                        musicDao.getAllMediaStoreSongIds()
+                    } else {
+                        songsToInsert.map { it.id }
+                    }
+                    if (autoScanLrc && lrcSongIds.isNotEmpty()) {
+                        Timber.tag(TAG)
+                            .i("Auto-scan LRC files enabled. Starting scan phase in chunks...")
+
+                        val totalToScan = lrcSongIds.size
+                        var totalScannedCount = 0
+
+                        lrcSongIds.chunked(1000).forEach { idBatch ->
+                            val batchEntities = musicDao.getSongsByIdsListSimple(idBatch)
+                            val batchSongs =
+                                    batchEntities.map { entity ->
+                                        Song(
+                                                id = entity.id.toString(),
+                                                title = entity.title,
+                                                artist = entity.artistName,
+                                                artistId = entity.artistId,
+                                                album = entity.albumName,
+                                                albumId = entity.albumId,
+                                                path = entity.filePath,
+                                                contentUriString = entity.contentUriString,
+                                                albumArtUriString = entity.albumArtUriString,
+                                                duration = entity.duration,
+                                                lyrics = entity.lyrics,
+                                                dateAdded = entity.dateAdded,
+                                                trackNumber = entity.trackNumber,
+                                                year = entity.year,
+                                                mimeType = entity.mimeType,
+                                                bitrate = entity.bitrate,
+                                                sampleRate = entity.sampleRate
+                                        )
+                                    }
+
+                            val batchScannedCount =
+                                    lyricsRepository.scanAndAssignLocalLrcFiles(batchSongs) {
+                                            current,
+                                            total ->
+                                        // Progress within the current batch. Throttle to avoid invalidating
+                                        // observers/UI on every file while the user is browsing the app.
+                                        val overallCurrent = totalScannedCount + current
+                                        reportProgressThrottled(
+                                            overallCurrent,
+                                            totalToScan,
+                                            SyncProgress.SyncPhase.SCANNING_LRC.ordinal
+                                        )
+                                    }
+                            totalScannedCount += idBatch.size
+                            Log.d(
+                                    TAG,
+                                    "LRC Scan: Processed batch of ${idBatch.size}, total assigned so far: $batchScannedCount"
+                            )
+                        }
+
+                        Log.i(TAG, "LRC Scan finished for $totalToScan songs.")
+                    }
+
+                    if (anySongsFetched || deletedSongIds.isNotEmpty()) {
+                        setProgress(
+                            workDataOf(
+                                PROGRESS_PHASE to SyncProgress.SyncPhase.CLEANING_CACHE.ordinal
+                            )
+                        )
+                        val allSongIds = musicDao.getAllSongIds().toSet()
+                        AlbumArtCacheManager.cleanOrphanedCacheFiles(applicationContext, allSongIds)
+                    }
+
+                    // Sync cloud songs into the unified songs table.
+                    // OPT #7: Guard each source to avoid opening Room transactions when
+                    // the user hasn't configured that cloud provider.
+                    val hasTelegramChannels = telegramDao.getAllChannels().first().isNotEmpty()
+                    val isYoutubeConnected = youtubeDatastoreRepository.cookies.first().toRawCookie().isNotEmpty()
+                    
+                    val needsActiveCloudSync = hasTelegramChannels || isYoutubeConnected
+
+                    if (needsActiveCloudSync) {
+                        setProgress(
+                            workDataOf(
+                                PROGRESS_PHASE to SyncProgress.SyncPhase.SYNCING_CLOUD.ordinal
+                            )
+                        )
+                    }
+
+                    if (hasTelegramChannels) {
+                        syncTelegramData { current, total ->
+                            reportProgressThrottled(current, total, SyncProgress.SyncPhase.SYNCING_TELEGRAM_ART.ordinal)
+                        }
+                    } else {
+                        Log.d(TAG, "Skipping Telegram sync — no channels configured.")
+                    }
+
+                    if (isYoutubeConnected && shouldSyncYoutube) {
+                        syncYoutubeData()
+                    } else if (isYoutubeConnected) {
+                        Log.d(TAG, "Skipping YouTube sync — deferred until user explicitly force refreshes library.")
+                    } else {
+                        Log.d(TAG, "Skipping YouTube sync — not logged in.")
+                    }
+
+                    // Recalculate total
+                    val finalTotalSongs = musicDao.getSongCount().first()
+
+                    Result.success(workDataOf(OUTPUT_TOTAL_SONGS to finalTotalSongs.toLong()))
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error during MediaStore synchronization", e)
+                    Result.failure()
+                } finally {
+                    Trace.endSection() // End SyncWorker.doWork
+                }
+            }
+
+    /** Data class to hold the result of multi-artist preprocessing. */
+    private data class MultiArtistProcessResult(
+        val songs: List<SongEntity>,
+        val albums: List<AlbumEntity>,
+        val artists: List<ArtistEntity>,
+        val crossRefs: List<SongArtistCrossRef>
+    )
+
+    /**
+     * Process songs with multi-artist support. Splits artist names by delimiters and creates proper
+     * cross-references.
+     */
+    private fun preProcessAndDeduplicateWithMultiArtist(
+            songs: List<SongEntity>,
+            artistDelimiters: List<String>,
+            wordDelimiters: List<String> = emptyList(),
+            extractFromTitle: Boolean = true,
+            groupByAlbumArtist: Boolean,
+            existingArtistMetadata: Map<Long, Pair<String?, String?>>,
+            existingAlbums: List<AlbumEntity>,
+            existingArtistIdMap: MutableMap<String, Long>,
+            initialMaxArtistId: Long
+    ): MultiArtistProcessResult {
+        
+        val nextArtistId = AtomicLong(initialMaxArtistId + 1)
+        val artistNameToId = existingArtistIdMap // Re-use the map passed in
+        
+        val allCrossRefs = mutableListOf<SongArtistCrossRef>()
+        val artistTrackCounts = mutableMapOf<Long, Int>()
+        val albumMap = mutableMapOf<AlbumGroupingKey, Long>()
+        val artistSplitCache = mutableMapOf<String, List<String>>()
+        val correctedSongs = ArrayList<SongEntity>(songs.size)
+
+        existingAlbums
+            .sortedBy { it.id }
+            .forEach { album ->
+                buildAlbumGroupingKeys(album).forEach { key ->
+                    albumMap.putIfAbsent(key, album.id)
+                }
+            }
+
+        songs.forEach { song ->
+            val rawArtistName = song.artistName
+            val songArtistNameTrimmed = rawArtistName.trim()
+
+            // Split artist field by character + word delimiters
+            val allArtistsForSong =
+                    artistSplitCache.getOrPut("$rawArtistName\u0000${song.title}\u0000$extractFromTitle") {
+                        collectArtistNames(
+                            rawArtistName = rawArtistName,
+                            title = song.title,
+                            artistDelimiters = artistDelimiters,
+                            wordDelimiters = wordDelimiters,
+                            extractFromTitle = extractFromTitle
+                        )
+                    }
+
+            allArtistsForSong.forEach { artistName ->
+                val normalizedName = artistName.trim()
+                if (normalizedName.isNotEmpty() && !artistNameToId.containsKey(normalizedName)) {
+                     val id = nextArtistId.getAndIncrement()
+                     artistNameToId[normalizedName] = id
+                }
+            }
+
+            val primaryArtistName =
+                    allArtistsForSong.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: songArtistNameTrimmed
+            val primaryArtistId = artistNameToId[primaryArtistName] ?: song.artistId
+
+            allArtistsForSong.forEachIndexed { index, artistName ->
+                val normalizedName = artistName.trim()
+                val artistId = artistNameToId[normalizedName]
+                if (artistId != null) {
+                    val isPrimary = (index == 0) // First artist is primary
+                    allCrossRefs.add(
+                            SongArtistCrossRef(
+                                    songId = song.id,
+                                    artistId = artistId,
+                                    isPrimary = isPrimary
+                            )
+                    )
+                    artistTrackCounts[artistId] = (artistTrackCounts[artistId] ?: 0) + 1
+                }
+            }
+
+            // --- Album Logic ---
+            val albumKey = buildAlbumGroupingKey(song)
+            val finalAlbumId = albumMap.getOrPut(albumKey) { song.albumId }
+
+            // Build serialized artists JSON for efficient loading without JOINs
+            val artistRefsForJson = allArtistsForSong.mapIndexed { index, name ->
+                val normalizedName = name.trim()
+                val artistId = artistNameToId[normalizedName] ?: 0L
+                ArtistRef(id = artistId, name = normalizedName, isPrimary = index == 0)
+            }.filter { it.name.isNotEmpty() }
+
+            correctedSongs.add(
+                    song.copy(
+                            artistId = primaryArtistId,
+                            artistName = rawArtistName, // Preserving full artist string for display
+                            albumId = finalAlbumId,
+                            artistsJson = serializeArtistRefs(artistRefsForJson)
+                    )
+            )
+        }
+
+        // Build Entities
+        val artistEntities = artistNameToId.map { (name, id) ->
+            val count = artistTrackCounts[id] ?: 0
+            val metadata = existingArtistMetadata[id]
+            ArtistEntity(
+                id = id,
+                name = name,
+                trackCount = count,
+                imageUrl = metadata?.first,
+                customImageUri = metadata?.second
+            )
+        }
+        
+        // Re-calculate Album Entities from the corrected songs to ensure we have valid metadata (Art, Year)
+        // which isn't available in the simple albumMap (which only has ID)
+        val albumEntities = correctedSongs.groupBy { it.albumId }.map { (catAlbumId, songsInAlbum) ->
+             val firstSong = songsInAlbum.first()
+             val representativeAlbumArt = songsInAlbum.firstNotNullOfOrNull { it.albumArtUriString }
+             val determinedAlbumArtist = chooseAlbumDisplayArtist(
+                 songs = songsInAlbum,
+                 preferAlbumArtist = groupByAlbumArtist
+             )
+             val determinedAlbumArtistId = resolveAlbumDisplayArtistId(
+                 displayArtist = determinedAlbumArtist,
+                 songs = songsInAlbum,
+                 artistNameToId = artistNameToId,
+                 artistDelimiters = artistDelimiters,
+                 wordDelimiters = wordDelimiters
+             )
+             val metadataAlbumArtist = songsInAlbum
+                 .mapNotNull { song ->
+                     song.albumArtist?.takeIf { it.isNotBlank() }
+                 }
+                 .groupingBy { it }
+                 .eachCount()
+                 .maxByOrNull { it.value }
+                 ?.key
+
+             AlbumEntity(
+                 id = catAlbumId,
+                 title = firstSong.albumName,
+                 artistName = determinedAlbumArtist,
+                 artistId = determinedAlbumArtistId,
+                 albumArtUriString = representativeAlbumArt,
+                 songCount = songsInAlbum.size,
+                 dateAdded = firstSong.dateAdded,
+                 year = firstSong.year,
+                 albumArtist = metadataAlbumArtist
+             )
+        }
+
+        return MultiArtistProcessResult(
+                songs = correctedSongs, // Corrected songs have the right Album IDs now
+                albums = albumEntities,
+                artists = artistEntities,
+                crossRefs = allCrossRefs
+        )
+    }
+
+    /**
+     * Fetches a map of Song ID -> Genre Name using the MediaStore.Audio.Genres table. This is
+     * necessary because the GENRE column in MediaStore.Audio.Media is not reliably available or
+     * populated on all Android versions (especially pre-API 30).
+     * 
+     * Optimized: 
+     * 1. Caches results for 1 hour to avoid refetching on incremental syncs
+     * 2. Fetches all genres first, then queries members in parallel with controlled concurrency
+     */
+    private suspend fun fetchGenreMap(forceRefresh: Boolean = false): Map<Long, String> = coroutineScope {
+        // Optimization: Skip genre map on Android 11+ because we can query GENRE directly.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return@coroutineScope emptyMap()
+        }
+
+        // Check cache first (valid for 1 hour)
+        val now = System.currentTimeMillis()
+        val cacheAge = now - genreMapCacheTimestamp
+        if (!forceRefresh && genreMapCache.isNotEmpty() && cacheAge < GENRE_CACHE_TTL_MS) {
+            Log.d(TAG, "Using cached genre map (${genreMapCache.size} entries, age: ${cacheAge/1000}s)")
+            return@coroutineScope genreMapCache
+        }
+        
+        val genreMap = ConcurrentHashMap<Long, String>()
+        val genreProjection = arrayOf(MediaStore.Audio.Genres._ID, MediaStore.Audio.Genres.NAME)
+        
+        // Semaphore to limit concurrent queries (avoid overwhelming ContentResolver)
+        val querySemaphore = Semaphore(4)
+
+        try {
+            // Step 1: Fetch all genres (single query)
+            val genres = mutableListOf<Pair<Long, String>>()
+            
+            contentResolver.query(
+                            MediaStore.Audio.Genres.EXTERNAL_CONTENT_URI,
+                            genreProjection,
+                            null,
+                            null,
+                            null
+                    )
+                    ?.use { cursor ->
+                        val idCol = cursor.getColumnIndex(MediaStore.Audio.Genres._ID)
+                        val nameCol = cursor.getColumnIndex(MediaStore.Audio.Genres.NAME)
+
+                        if (idCol >= 0 && nameCol >= 0) {
+                            while (cursor.moveToNext()) {
+                                val genreId = cursor.getLong(idCol)
+                                val genreName = cursor.getString(nameCol)
+
+                                if (!genreName.isNullOrBlank() &&
+                                                !genreName.equals("unknown", ignoreCase = true)
+                                ) {
+                                    genres.add(genreId to genreName)
+                                }
+                            }
+                        }
+                    }
+            
+            // Step 2: Fetch members for each genre in parallel (controlled concurrency)
+            genres.map { (genreId, genreName) ->
+                async(Dispatchers.IO) {
+                    querySemaphore.withPermit {
+                        val membersUri =
+                                MediaStore.Audio.Genres.Members.getContentUri(
+                                        "external",
+                                        genreId
+                                )
+                        val membersProjection =
+                                arrayOf(MediaStore.Audio.Genres.Members.AUDIO_ID)
+
+                        contentResolver.query(
+                                        membersUri,
+                                        membersProjection,
+                                        null,
+                                        null,
+                                        null
+                                )
+                                ?.use { membersCursor ->
+                                    val audioIdCol =
+                                            membersCursor.getColumnIndex(
+                                                    MediaStore.Audio.Genres.Members.AUDIO_ID
+                                            )
+                                    if (audioIdCol >= 0) {
+                                        while (membersCursor.moveToNext()) {
+                                            val audioId = membersCursor.getLong(audioIdCol)
+                                            // If a song has multiple genres, the last one processed wins.
+                                            // This is acceptable as a primary genre for display.
+                                            genreMap[audioId] = genreName
+                                        }
+                                    }
+                                }
+                    }
+                }
+            }.awaitAll()
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error fetching genre map", e)
+        }
+        
+        // Update cache
+        if (genreMap.isNotEmpty()) {
+            genreMapCache = genreMap.toMap()
+            genreMapCacheTimestamp = System.currentTimeMillis()
+            Log.d(TAG, "Genre map cache updated with ${genreMap.size} entries")
+        }
+        
+        genreMap
+    }
+
+    /** Raw data extracted from cursor - lightweight class for fast iteration */
+    private data class RawSongData(
+            val id: Long,
+            val albumId: Long,
+            val artistId: Long,
+            val filePath: String,
+            val mimeType: String?,
+            val title: String,
+            val artist: String,
+            val album: String,
+            val albumArtist: String?,
+            val duration: Long,
+            val trackNumber: Int,
+            val discNumber: Int?,
+            val year: Int,
+            val dateModified: Long,
+            val dateAdded: Long = 0L,
+            val genre: String?
+    )
+
+    private fun isSongUnchanged(raw: RawSongData, existing: SongEntity?): Boolean {
+        if (existing == null) return false
+
+        val lastSlash = raw.filePath.lastIndexOf('/')
+        val parentDir = if (lastSlash > 0) raw.filePath.substring(0, lastSlash) else ""
+        val existingDateModifiedSeconds = TimeUnit.MILLISECONDS.toSeconds(existing.dateAdded)
+
+        return existing.filePath == raw.filePath &&
+            existing.parentDirectoryPath == parentDir &&
+            existing.title == raw.title &&
+            existing.artistName == raw.artist &&
+            existing.albumName == raw.album &&
+            existing.albumId == raw.albumId &&
+            existing.artistId == raw.artistId &&
+            existing.duration == raw.duration &&
+            existing.trackNumber == raw.trackNumber &&
+            existing.discNumber == raw.discNumber &&
+            existing.year == raw.year &&
+            existingDateModifiedSeconds == raw.dateModified
+    }
+
+    private suspend fun fetchMusicFromMediaStore(
+            sinceTimestamp: Long, // Seconds
+            forceMetadata: Boolean,
+            directoryResolver: DirectoryRuleResolver,
+            isRebuild: Boolean,
+            progressBatchSize: Int,
+            onProgress: suspend (current: Int, total: Int, phaseOrdinal: Int) -> Unit
+    ): List<SongEntity> {
+        Trace.beginSection("SyncWorker.fetchMusicFromMediaStore")
+
+        val deepScan = forceMetadata
+        val genreMap = fetchGenreMap() // Load genres upfront
+
+        val projectionList = mutableListOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
+                MediaStore.Audio.Media.ARTIST_ID,
+                MediaStore.Audio.Media.ALBUM,
+                MediaStore.Audio.Media.ALBUM_ID,
+                MediaStore.Audio.Media.ALBUM_ARTIST,
+                MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.DATA,
+                MediaStore.Audio.Media.MIME_TYPE,
+                MediaStore.Audio.Media.TRACK,
+                MediaStore.Audio.Media.YEAR,
+                MediaStore.Audio.Media.DATE_MODIFIED,
+                MediaStore.Audio.Media.DATE_ADDED
+        )
+
+        // API 30+ supports GENRE in the main audio table
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            projectionList.add(MediaStore.Audio.Media.GENRE)
+        }
+
+        val projection = projectionList.toTypedArray()
+
+        val (baseSelection, baseArgs) = buildLocalAudioSelection(minSongDurationMs)
+        val selectionBuilder = StringBuilder(baseSelection)
+        val selectionArgsList = baseArgs.toMutableList()
+
+        // Incremental selection
+        if (sinceTimestamp > 0) {
+            selectionBuilder.append(
+                    " AND (${MediaStore.Audio.Media.DATE_MODIFIED} > ? OR ${MediaStore.Audio.Media.DATE_ADDED} > ?)"
+            )
+            selectionArgsList.add(sinceTimestamp.toString())
+            selectionArgsList.add(sinceTimestamp.toString())
+        }
+
+        val selection = selectionBuilder.toString()
+        val selectionArgs = selectionArgsList.toTypedArray()
+
+        // Phase 1: Fast cursor iteration to collect raw data
+        val rawDataList = mutableListOf<RawSongData>()
+
+        contentResolver.query(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        projection,
+                        selection,
+                        selectionArgs,
+                        null
+                )
+                ?.use { cursor ->
+                    val totalCount = cursor.count
+                    onProgress(0, totalCount, SyncProgress.SyncPhase.FETCHING_MEDIASTORE.ordinal)
+
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                    val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                    val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                    val artistIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST_ID)
+                    val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                    val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+                    val albumArtistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM_ARTIST)
+                    val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                    val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+                    val mimeTypeCol = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+                    val trackCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+                    val yearCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
+                    val dateModifiedCol =
+                            cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+                    val dateAddedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                    val genreCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
+                    } else -1
+
+                    while (cursor.moveToNext()) {
+                        try {
+                            val data = cursor.getString(dataCol) ?: continue
+                            val lastSlash = data.lastIndexOf('/')
+                            if (lastSlash > 0) {
+                                val normalizedParent = data.substring(0, lastSlash)
+                                if (directoryResolver.isBlocked(normalizedParent)) {
+                                    continue
+                                }
+                            }
+                        } catch (e: Exception) {
+                            // Proceed on error
+                        }
+
+                        rawDataList.add(
+                                RawSongData(
+                                        id = cursor.getLong(idCol),
+                                        albumId = cursor.getLong(albumIdCol),
+                                        artistId = cursor.getLong(artistIdCol),
+                                        filePath = cursor.getString(dataCol) ?: "",
+                                        mimeType = if (mimeTypeCol >= 0) cursor.getString(mimeTypeCol) else null,
+                                        title =
+                                                cursor.getString(titleCol)
+                                                        .normalizeMetadataTextOrEmpty()
+                                                        .ifEmpty { "Unknown Title" },
+                                        artist =
+                                                cursor.getString(artistCol)
+                                                        .normalizeMetadataTextOrEmpty()
+                                                        .ifEmpty { "Unknown Artist" },
+                                        album =
+                                                cursor.getString(albumCol)
+                                                        .normalizeMetadataTextOrEmpty()
+                                                        .ifEmpty { "Unknown Album" },
+                                        albumArtist =
+                                                if (albumArtistCol >= 0)
+                                                        cursor.getString(albumArtistCol)
+                                                                ?.normalizeMetadataTextOrEmpty()
+                                                                ?.takeIf { it.isNotBlank() }
+                                                else null,
+                                        duration = cursor.getLong(durationCol),
+                                        trackNumber = cursor.getInt(trackCol) % 1000,
+                                        discNumber = (cursor.getInt(trackCol) / 1000).takeIf { it > 0 },
+                                        year = cursor.getInt(yearCol),
+                                        dateModified = cursor.getLong(dateModifiedCol),
+                                        dateAdded = if (dateAddedCol >= 0) cursor.getLong(dateAddedCol) else 0L,
+                                        genre = if (genreCol >= 0) cursor.getString(genreCol) else null
+                                )
+                        )
+                    }
+                }
+
+        if (rawDataList.isEmpty()) {
+            Log.i(TAG, "MediaStore cursor produced 0 raw songs after directory filtering")
+            Trace.endSection()
+            return emptyList()
+        }
+
+        // Phase 2: Identify changed songs and merge with existing data in chunks
+        val artistDelimiters = userPreferencesRepository.artistDelimitersFlow.first()
+        val artistWordDelimiters = userPreferencesRepository.artistWordDelimitersFlow.first()
+        val rawSongCount = rawDataList.size
+        val songsToProcess = if (isRebuild) {
+             rawDataList.toList()
+        } else {
+            // Find existing data for these songs to avoid unnecessary reprocessing
+            // and to preserve user edits.
+            val results = mutableListOf<RawSongData>()
+            
+            rawDataList.chunked(500).forEach { batch ->
+                val ids = batch.map { it.id }
+                val existingMap = musicDao.getSongsByIdsListSimple(ids).associateBy { it.id }
+                
+                batch.forEach { raw ->
+                    val existing = existingMap[raw.id]
+                    if (!isSongUnchanged(raw, existing)) {
+                        results.add(raw)
+                    }
+                }
+            }
+            results
+        }
+
+        // rawDataList is no longer needed — release its memory before the processing phase,
+        // which may allocate large existingMap objects and metadata ByteArrays.
+        rawDataList.clear()
+
+        val totalCount = songsToProcess.size
+        Log.i(
+            TAG,
+            "MediaStore raw=$rawSongCount, songsToProcess=$totalCount, isRebuild=$isRebuild"
+        )
+        if (totalCount == 0) {
+            Trace.endSection()
+            return emptyList()
+        }
+
+        // Phase 3: Parallel processing of songs with metadata merging
+        onProgress(0, totalCount, SyncProgress.SyncPhase.PROCESSING_FILES.ordinal)
+        val processedCount = AtomicInteger(0)
+        val concurrencyLimit = if (isLowRamDevice) 1 else 2
+        val semaphore = Semaphore(concurrencyLimit)
+
+        // Process batches sequentially so each batch's existingMap can be GC'd before the next
+        // batch is loaded. The semaphore still limits concurrency within each batch.
+        val songs = mutableListOf<SongEntity>()
+        for (batch in songsToProcess.chunked(if (isLowRamDevice) 80 else 120)) {
+            val ids = batch.map { it.id }
+            val existingMap = if (isRebuild) emptyMap() else musicDao.getSongsByIdsListSimple(ids).associateBy { it.id }
+            val batchResults = coroutineScope {
+                batch.map { raw ->
+                    async {
+                        semaphore.withPermit {
+                            val localSong = existingMap[raw.id]
+                            val mediaStoreSong =
+                                processSongData(
+                                    raw = raw,
+                                    genreMap = genreMap,
+                                    deepScan = deepScan,
+                                    // Do not force refresh cached art for every changed existing track.
+                                    // Embedded artwork extraction can decode huge images and makes sync jank/OOM-prone.
+                                    forceAlbumArtRefresh = deepScan
+                                )
+
+                            val song = if (localSong != null) {
+                                // Preserve user-edited fields
+                                mediaStoreSong.copy(
+                                    dateAdded = localSong.dateAdded,
+                                    lyrics = localSong.lyrics,
+                                    title = if (localSong.title.isNotBlank() && localSong.title != mediaStoreSong.title) localSong.title else mediaStoreSong.title,
+                                    artistName = choosePreferredArtistName(
+                                        localArtistName = localSong.artistName,
+                                        mediaStoreArtistName = mediaStoreSong.artistName,
+                                        artistDelimiters = artistDelimiters,
+                                        wordDelimiters = artistWordDelimiters
+                                    ),
+                                    albumName = if (localSong.albumName.isNotBlank() && localSong.albumName != mediaStoreSong.albumName) localSong.albumName else mediaStoreSong.albumName,
+                                    genre = localSong.genre ?: mediaStoreSong.genre,
+                                    trackNumber = if (localSong.trackNumber != 0) localSong.trackNumber else mediaStoreSong.trackNumber,
+                                    discNumber = localSong.discNumber ?: mediaStoreSong.discNumber,
+                                    albumArtUriString = mediaStoreSong.albumArtUriString
+                                )
+                            } else {
+                                mediaStoreSong
+                            }
+
+                            val count = processedCount.incrementAndGet()
+                            if (count % progressBatchSize == 0 || count == totalCount) {
+                                onProgress(count, totalCount, SyncProgress.SyncPhase.PROCESSING_FILES.ordinal)
+                            }
+                            song
+                        }
+                    }
+                }.awaitAll()
+            }
+            songs.addAll(batchResults)
+            // Give Room, UI and playback coroutines a chance to run between batches on midrange devices.
+            yield()
+        }
+
+        Trace.endSection()
+        return songs
+    }
+
+    /**
+     * Checks if a metadata field from MediaStore is a default/unknown placeholder.
+     * MediaStore uses `<unknown>` for unreadable fields, and our normalization
+     * may fall back to `"Unknown Artist"` / `"Unknown Album"` etc.
+     */
+    private fun isDefaultMetadata(value: String): Boolean {
+        val lower = value.trim().lowercase()
+        return lower.isEmpty() ||
+            lower == "<unknown>" ||
+            lower == "unknown" ||
+            lower == "unknown artist" ||
+            lower == "unknown album"
+    }
+
+    /**
+     * Process a single song's raw data into a SongEntity. This is the CPU/IO intensive work that
+     * benefits from parallelization.
+     */
+    private suspend fun processSongData(
+            raw: RawSongData,
+            genreMap: Map<Long, String>,
+            deepScan: Boolean,
+            forceAlbumArtRefresh: Boolean
+    ): SongEntity {
+        val parentDir = java.io.File(raw.filePath).parent ?: ""
+        val contentUriString =
+                ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, raw.id)
+                        .toString()
+
+        var albumArtUriString =
+                AlbumArtUtils.getAlbumArtUri(
+                        applicationContext,
+                        raw.filePath,
+                        raw.id,
+                        forceAlbumArtRefresh
+                )
+        val audioMetadata =
+                if (deepScan) getAudioMetadata(musicDao, raw.id, raw.filePath, true) else null
+
+        var title = raw.title
+        var artist = raw.artist
+        var album = raw.album
+        var albumArtist = resolveAlbumArtist(
+            rawAlbumArtist = raw.albumArtist,
+            metadataAlbumArtist = null
+        )
+        var trackNumber = raw.trackNumber
+        var discNumber = raw.discNumber
+        var year = raw.year
+        var genre: String? = genreMap[raw.id] ?: raw.genre // Use mapped genre as default, or direct genre from main cursor
+
+        var duration = raw.duration
+        var sampleRate = audioMetadata?.sampleRate
+        var bitrate = audioMetadata?.bitrate
+
+        val shouldAugmentMetadata =
+                deepScan ||
+                        raw.filePath.endsWith(".wav", true) ||
+                        raw.filePath.endsWith(".opus", true) ||
+                        raw.filePath.endsWith(".ogg", true) ||
+                        raw.filePath.endsWith(".oga", true) ||
+                        raw.filePath.endsWith(".aiff", true) ||
+                        raw.filePath.endsWith(".alac", true) ||
+                        raw.filePath.endsWith(".caf", true) ||
+                        raw.filePath.endsWith(".m4a", true) ||
+                        raw.filePath.endsWith(".m4b", true) ||
+                        raw.filePath.endsWith(".m4p", true) ||
+                        raw.filePath.endsWith(".aac", true) ||
+                        raw.duration <= 0 ||
+                        raw.mimeType?.contains("alac", ignoreCase = true) == true ||
+                        raw.mimeType?.contains("m4a", ignoreCase = true) == true ||
+                        raw.mimeType?.contains("mp4", ignoreCase = true) == true ||
+                        // Fallback: if MediaStore returned default/missing metadata,
+                        // try TagLib+JAudioTagger to read actual tags from the file.
+                        // MediaStore uses "<unknown>" for unreadable fields;
+                        // our normalization may produce "Unknown Artist"/"Unknown Album".
+                        raw.title.isBlank() ||
+                        isDefaultMetadata(raw.title) ||
+                        isDefaultMetadata(raw.artist) ||
+                        isDefaultMetadata(raw.album)
+
+        if (shouldAugmentMetadata) {
+            val file = java.io.File(raw.filePath)
+            if (file.exists()) {
+                try {
+                    AudioMetadataReader.read(file)?.let { meta ->
+                        if (!meta.title.isNullOrBlank()) title = meta.title
+                        if (!meta.artist.isNullOrBlank()) artist = meta.artist
+                        if (!meta.album.isNullOrBlank()) album = meta.album
+                        albumArtist = resolveAlbumArtist(
+                            rawAlbumArtist = albumArtist,
+                            metadataAlbumArtist = meta.albumArtist
+                        )
+                        if (!meta.genre.isNullOrBlank()) genre = meta.genre
+                        if (meta.trackNumber != null) trackNumber = meta.trackNumber
+                        if (meta.discNumber != null) discNumber = meta.discNumber
+                        if (meta.year != null) year = meta.year
+                        if (meta.durationMs != null && meta.durationMs > 0 && (duration <= 0 || deepScan)) {
+                            duration = meta.durationMs
+                        }
+                        if (sampleRate == null && meta.sampleRate != null) {
+                            sampleRate = meta.sampleRate
+                        }
+                        if (bitrate == null && meta.bitrate != null) {
+                            bitrate = meta.bitrate
+                        }
+
+                        meta.artwork?.let { art ->
+                            albumArtUriString = LocalArtworkUri.buildSongUri(raw.id)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to read metadata via TagLib for ${raw.filePath}", e)
+                }
+            }
+        }
+
+        val resolvedTitle = if (title.isBlank() || isDefaultMetadata(title)) {
+            java.io.File(raw.filePath).nameWithoutExtension.ifBlank { "Unknown Title" }
+        } else {
+            title
+        }
+
+        return SongEntity(
+                id = raw.id,
+                title = resolvedTitle,
+                artistName = artist,
+                artistId = raw.artistId,
+                albumArtist = albumArtist,
+                albumName = album,
+                albumId = raw.albumId,
+                contentUriString = contentUriString,
+                albumArtUriString = albumArtUriString,
+                duration = duration,
+                genre = genre?.takeIf { it.isNotBlank() } ?: "Local Music",
+                filePath = raw.filePath,
+                parentDirectoryPath = parentDir,
+                trackNumber = trackNumber,
+                discNumber = discNumber,
+                year = year,
+                dateAdded = when {
+                    raw.dateAdded > 0 -> TimeUnit.SECONDS.toMillis(raw.dateAdded)
+                    raw.dateModified > 0 -> TimeUnit.SECONDS.toMillis(raw.dateModified)
+                    else -> System.currentTimeMillis()
+                },
+                mimeType = audioMetadata?.mimeType ?: raw.mimeType ?: when (val ext = raw.filePath.substringAfterLast('.', "").lowercase()) {
+                    "alac" -> "audio/alac"
+                    "caf" -> "audio/x-caf"
+                    "m4a", "m4b", "m4p" -> "audio/mp4"
+                    "aac" -> "audio/aac"
+                    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                },
+                sampleRate = sampleRate,
+                bitrate = bitrate,
+                sourceType = SourceType.LOCAL
+        )
+    }
+
+    /**
+     * Triggers a media scan ONLY for new files that are not yet in MediaStore.
+     * This is a fast, incremental scan optimized for pull-to-refresh.
+     * It compares filesystem files with MediaStore entries and only scans the difference.
+     */
+    private suspend fun triggerMediaScanForNewFiles(directoryResolver: DirectoryRuleResolver) {
+        withContext(Dispatchers.IO) {
+            val externalRoot = Environment.getExternalStorageDirectory()
+            val allowedSet =
+                userPreferencesRepository.allowedDirectoriesFlow.first().map { File(it) }.toSet()
+            Log.i(TAG, "Starting media scan for new files. Explicit includes: ${allowedSet.size}")
+
+            // Get all file paths currently in MediaStore
+            val mediaStorePaths = fetchMediaStoreFilePaths()
+            Log.d(TAG, "MediaStore has ${mediaStorePaths.size} known files")
+
+            val scanRoots =
+                collectPreferredScanRoots(
+                    externalRoot = externalRoot,
+                    mediaStorePaths = mediaStorePaths,
+                    explicitAllowedRoots = allowedSet,
+                    directoryResolver = directoryResolver
+                )
+
+            if (scanRoots.isEmpty()) {
+                Log.d(TAG, "No eligible roots found for media scan")
+                return@withContext
+            }
+
+            // Collect audio files from filesystem that are NOT in MediaStore
+            val audioExtensions =
+                    setOf("mp3", "flac", "m4a", "wav", "ogg", "opus", "aac", "wma", "aiff", "alac", "caf")
+            val newFilesToScan = linkedSetOf<String>()
+
+            var walkedFileCount = 0
+            scanRoots.forEach { root ->
+                val candidates = root.walkTopDown()
+                    .onEnter { dir ->
+                        val name = dir.name
+                        if (dir.isHidden || name.startsWith(".")) return@onEnter false
+                        val path = dir.absolutePath
+                        if (directoryResolver.isBlocked(path)) return@onEnter false
+
+                        if (File(dir, ".nomedia").exists()) {
+                            val isAllowed = allowedSet.any { allowed ->
+                                allowed.absolutePath == path || allowed.absolutePath.startsWith("$path/")
+                            }
+                            if (!isAllowed) return@onEnter false
+                        }
+
+                        // Default Skip Rules (System Folders)
+                        val isSystemFolder = (name == "Android" || name == "data" || name == "obb")
+                        if (isSystemFolder) {
+                            // Check if this specific folder is Explicitly Allowed or is a Parent of an allowed folder
+                            // e.g. if Allowed is "Android/media", we MUST enter "Android".
+                            // e.g. if Allowed is "Android" (root), we MUST enter "Android".
+                            val isAllowed = allowedSet.any { allowed ->
+                                allowed.absolutePath == path || allowed.absolutePath.startsWith("$path/")
+                            }
+
+                            if (!isAllowed) {
+                                // Apply strict skipping for Android/data and Android/obb if not allowed
+                                val parent = dir.parentFile
+                                if (name == "Android" && parent?.absolutePath == Environment.getExternalStorageDirectory().absolutePath) return@onEnter false
+                                if (parent?.name == "Android" && (name == "data" || name == "obb")) return@onEnter false
+                            }
+                        }
+                        true
+                    }
+                    .filter { it.isFile && it.extension.lowercase() in audioExtensions }
+                    .filter { it.absolutePath !in mediaStorePaths } // Only new files
+
+                for (file in candidates) {
+                    newFilesToScan.add(file.absolutePath)
+                    walkedFileCount++
+                    if (walkedFileCount % 256 == 0) yield()
+                }
+            }
+
+            if (newFilesToScan.isEmpty()) {
+                Log.d(TAG, "No new audio files found - MediaStore is up to date")
+                return@withContext
+            }
+
+            Log.i(TAG, "Found ${newFilesToScan.size} NEW audio files to scan")
+
+            // Scan only the new files with explicit mime types so non-standard extensions like .alac/.caf get MEDIA_TYPE_AUDIO
+            val latch = CountDownLatch(1)
+            var scannedCount = 0
+
+            val mimeTypes = newFilesToScan.map { path ->
+                val ext = path.substringAfterLast('.', "").lowercase()
+                when (ext) {
+                    "alac" -> "audio/alac"
+                    "caf" -> "audio/x-caf"
+                    "m4a", "m4b", "m4p" -> "audio/mp4"
+                    "aac" -> "audio/aac"
+                    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "audio/*"
+                }
+            }.toTypedArray()
+
+            MediaScannerConnection.scanFile(
+                applicationContext, 
+                newFilesToScan.toTypedArray(),
+                mimeTypes
+            ) { _, _ ->
+                scannedCount++
+                if (scannedCount >= newFilesToScan.size) {
+                    latch.countDown()
+                }
+            }
+
+            // Wait for scan to complete (max 15 seconds)
+            val completed = latch.await(15, TimeUnit.SECONDS)
+            if (!completed) {
+                Log.w(TAG, "Media scan timeout after scanning $scannedCount/${newFilesToScan.size} files")
+            } else {
+                Log.i(TAG, "Media scan completed for ${newFilesToScan.size} new files")
+            }
+        }
+    }
+
+    private fun collectPreferredScanRoots(
+        externalRoot: File,
+        mediaStorePaths: Set<String>,
+        explicitAllowedRoots: Set<File>,
+        directoryResolver: DirectoryRuleResolver
+    ): List<File> {
+        val candidates = linkedSetOf<File>()
+
+        if (explicitAllowedRoots.isNotEmpty()) {
+            // 1) Explicitly allowed roots always get priority and restrict scanning to ONLY these.
+            explicitAllowedRoots.forEach { candidates.add(it) }
+        } else {
+            // 2) Default back to common user-facing music/audio directories only.
+            listOf(
+                Environment.DIRECTORY_MUSIC,
+                Environment.DIRECTORY_DOWNLOADS,
+                Environment.DIRECTORY_PODCASTS,
+                Environment.DIRECTORY_AUDIOBOOKS
+            ).forEach { dirName ->
+                candidates.add(Environment.getExternalStoragePublicDirectory(dirName))
+            }
+        }
+
+        val existingRoots =
+            candidates
+                .map { it.absoluteFile }
+                .distinctBy { it.absolutePath }
+                .filter { it.exists() && it.isDirectory }
+                .filterNot { directoryResolver.isBlocked(it.absolutePath) }
+
+        if (existingRoots.isEmpty()) return emptyList()
+        return pruneNestedRoots(existingRoots)
+    }
+
+    private fun pruneNestedRoots(roots: List<File>): List<File> {
+        val normalizedRoots = roots.distinctBy { it.absolutePath.trimEnd('/') }
+        val kept = mutableListOf<File>()
+        normalizedRoots
+            .sortedBy { it.absolutePath.length }
+            .forEach { candidate ->
+                val candidatePath = candidate.absolutePath.trimEnd('/')
+                val coveredByParent = kept.any { root ->
+                    val rootPath = root.absolutePath.trimEnd('/')
+                    candidatePath == rootPath || candidatePath.startsWith("$rootPath/")
+                }
+                if (!coveredByParent) {
+                    kept.add(candidate)
+                }
+            }
+        return kept
+    }
+
+    /**
+     * Fetches all IDs currently available in MediaStore to identify deleted songs.
+     */
+    private fun fetchMediaStoreIds(directoryResolver: DirectoryRuleResolver): Set<Long> {
+        val ids = mutableSetOf<Long>()
+        val projection = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DATA)
+        val (selection, selectionArgs) = buildLocalAudioSelection(minSongDurationMs)
+
+        contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            null
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+            while (cursor.moveToNext()) {
+                val data = cursor.getString(dataCol)
+                if (data != null) {
+                    val parentPath = File(data).parent
+                    if (parentPath != null && directoryResolver.isBlocked(File(parentPath).absolutePath)) {
+                        continue
+                    }
+                }
+                ids.add(cursor.getLong(idCol))
+            }
+        }
+        return ids
+    }
+
+    /**
+     * Fetches all file paths currently known to MediaStore.
+     * Used to identify new files that need scanning.
+     */
+    private fun fetchMediaStoreFilePaths(): Set<String> {
+        val paths = HashSet<String>()
+        val projection = arrayOf(MediaStore.Audio.Media.DATA)
+        val (selection, selectionArgs) = buildLocalAudioSelection(minSongDurationMs)
+        
+        contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            null
+        )?.use { cursor ->
+            val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+            if (dataCol >= 0) {
+                while (cursor.moveToNext()) {
+                    cursor.getString(dataCol)?.let { paths.add(it) }
+                }
+            }
+        }
+        return paths
+    }
+
+    companion object {
+        const val WORK_NAME = "com.unshoo.pixelmusic.data.worker.SyncWorker"
+        private const val TAG = "SyncWorker"
+        const val INPUT_FORCE_METADATA = "input_force_metadata"
+        const val INPUT_SYNC_MODE = "input_sync_mode"
+        const val INPUT_DEFER_MAINTENANCE = "input_defer_maintenance"
+        const val INPUT_SYNC_YOUTUBE = "input_sync_youtube"
+        private const val MAINTENANCE_WORK_NAME = "$WORK_NAME.maintenance"
+
+        // Progress reporting constants
+        const val PROGRESS_CURRENT = "progress_current"
+        const val PROGRESS_TOTAL = "progress_total"
+        const val PROGRESS_PHASE = "progress_phase"
+        const val OUTPUT_TOTAL_SONGS = "output_total_songs"
+        private const val NETEASE_SONG_ID_OFFSET = 3_000_000_000_000L
+        private const val NETEASE_ALBUM_ID_OFFSET = 4_000_000_000_000L
+        private const val NETEASE_ARTIST_ID_OFFSET = 5_000_000_000_000L
+        private const val NETEASE_PARENT_DIRECTORY = "/Cloud/Netease"
+        private const val NETEASE_GENRE = "Netease Cloud"
+
+        private const val YOUTUBE_SONG_ID_OFFSET = YouTubeIdUtils.YOUTUBE_SONG_ID_OFFSET
+        private const val YOUTUBE_ALBUM_ID_OFFSET = YouTubeIdUtils.YOUTUBE_ALBUM_ID_OFFSET
+        private const val YOUTUBE_ARTIST_ID_OFFSET = YouTubeIdUtils.YOUTUBE_ARTIST_ID_OFFSET
+        private const val YOUTUBE_PARENT_DIRECTORY = "/Cloud/YouTube"
+        private const val YOUTUBE_GENRE = "YouTube"
+
+        // Genre cache - shared across worker instances to avoid refetching on incremental syncs
+        private const val GENRE_CACHE_TTL_MS = 60 * 60 * 1000L // 1 hour
+        @Volatile private var genreMapCache: Map<Long, String> = emptyMap()
+        @Volatile private var genreMapCacheTimestamp: Long = 0L
+        
+        fun invalidateGenreCache() {
+            genreMapCache = emptyMap()
+            genreMapCacheTimestamp = 0L
+            Log.d(TAG, "Genre cache invalidated")
+        }
+
+        fun startUpSyncWork(deepScan: Boolean = false) =
+                OneTimeWorkRequestBuilder<SyncWorker>()
+                        .setInputData(
+                                workDataOf(
+                                        INPUT_FORCE_METADATA to deepScan,
+                                        INPUT_DEFER_MAINTENANCE to true,
+                                        INPUT_SYNC_MODE to SyncMode.INCREMENTAL.name,
+                                        INPUT_SYNC_YOUTUBE to false
+                                )
+                        )
+                        // Do not compete with cold-start composition, image loading and player restore.
+                        // Manual refresh still uses incrementalSyncWork() and starts immediately.
+                        .setInitialDelay(20, TimeUnit.SECONDS)
+                        .build()
+
+        fun incrementalSyncWork() =
+                OneTimeWorkRequestBuilder<SyncWorker>()
+                        .setInputData(
+                                workDataOf(
+                                        INPUT_SYNC_MODE to SyncMode.INCREMENTAL.name,
+                                        INPUT_SYNC_YOUTUBE to false
+                                )
+                        )
+                        .build()
+
+        fun forceCloudSyncWork() =
+                OneTimeWorkRequestBuilder<SyncWorker>()
+                        .setInputData(
+                                workDataOf(
+                                        INPUT_SYNC_MODE to SyncMode.INCREMENTAL.name,
+                                        INPUT_SYNC_YOUTUBE to true
+                                )
+                        )
+                        .build()
+
+        // Full rescans and rebuilds do heavy bulk writes to Room + the album art cache.
+        // Requiring non-critical storage prevents partial/corrupt syncs when the device is
+        // nearly full. Not applied to incremental/startup sync so the library still appears
+        // immediately when the user opens the app.
+        private val heavySyncConstraints: Constraints =
+                Constraints.Builder()
+                        .setRequiresStorageNotLow(true)
+                        .build()
+
+        fun fullSyncWork(deepScan: Boolean = false) =
+                OneTimeWorkRequestBuilder<SyncWorker>()
+                        .setInputData(
+                                workDataOf(
+                                        INPUT_SYNC_MODE to SyncMode.FULL.name,
+                                        INPUT_FORCE_METADATA to deepScan,
+                                        INPUT_SYNC_YOUTUBE to true
+                                )
+                        )
+                        .setConstraints(heavySyncConstraints)
+                        .build()
+
+        fun rebuildDatabaseWork() =
+                OneTimeWorkRequestBuilder<SyncWorker>()
+                        .setInputData(
+                                workDataOf(
+                                        INPUT_SYNC_MODE to SyncMode.REBUILD.name,
+                                        INPUT_SYNC_YOUTUBE to true
+                                )
+                        )
+                        .setConstraints(heavySyncConstraints)
+                        .build()
+    }
+    
+    private fun enqueueDeferredMaintenance() {
+        val constraints = Constraints.Builder()
+            .setRequiresDeviceIdle(true)
+            .setRequiresStorageNotLow(true)
+            .build()
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInputData(workDataOf(INPUT_SYNC_MODE to SyncMode.MAINTENANCE.name))
+            .setConstraints(constraints)
+            .setInitialDelay(2, TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+            MAINTENANCE_WORK_NAME,
+            ExistingWorkPolicy.KEEP,
+            request
+        )
+    }
+
+    private suspend fun runDeferredMaintenance(
+        reportProgress: suspend (Int, Int, Int) -> Unit
+    ): Int {
+        val mediaStoreSongIds = musicDao.getAllMediaStoreSongIds()
+        if (userPreferencesRepository.autoScanLrcFilesFlow.first() && mediaStoreSongIds.isNotEmpty()) {
+            var scannedCount = 0
+            val total = mediaStoreSongIds.size
+            mediaStoreSongIds.chunked(1_000).forEach { idBatch ->
+                val songs = musicDao.getSongsByIdsListSimple(idBatch).map { entity ->
+                    Song(
+                        id = entity.id.toString(),
+                        title = entity.title,
+                        artist = entity.artistName,
+                        artistId = entity.artistId,
+                        album = entity.albumName,
+                        albumId = entity.albumId,
+                        path = entity.filePath,
+                        contentUriString = entity.contentUriString,
+                        albumArtUriString = entity.albumArtUriString,
+                        duration = entity.duration,
+                        lyrics = entity.lyrics,
+                        dateAdded = entity.dateAdded,
+                        trackNumber = entity.trackNumber,
+                        year = entity.year,
+                        mimeType = entity.mimeType,
+                        bitrate = entity.bitrate,
+                        sampleRate = entity.sampleRate
+                    )
+                }
+                lyricsRepository.scanAndAssignLocalLrcFiles(songs) { current, _ ->
+                    reportProgress(
+                        scannedCount + current,
+                        total,
+                        SyncProgress.SyncPhase.SCANNING_LRC.ordinal
+                    )
+                }
+                scannedCount += idBatch.size
+            }
+        }
+
+        setProgress(workDataOf(PROGRESS_PHASE to SyncProgress.SyncPhase.CLEANING_CACHE.ordinal))
+        AlbumArtCacheManager.cleanOrphanedCacheFiles(
+            applicationContext,
+            musicDao.getAllSongIds().toSet()
+        )
+
+        val hasTelegramChannels = telegramDao.getAllChannels().first().isNotEmpty()
+        val isYoutubeConnected = youtubeDatastoreRepository.cookies.first().toRawCookie().isNotEmpty()
+        if (hasTelegramChannels || isYoutubeConnected) {
+            setProgress(workDataOf(PROGRESS_PHASE to SyncProgress.SyncPhase.SYNCING_CLOUD.ordinal))
+        }
+        if (hasTelegramChannels) {
+            syncTelegramData { current, total ->
+                reportProgress(current, total, SyncProgress.SyncPhase.SYNCING_TELEGRAM_ART.ordinal)
+            }
+        }
+        if (isYoutubeConnected) {
+            syncYoutubeData()
+        }
+        return musicDao.getSongCountOnce()
+    }
+
+    // Logic to sync Telegram songs into main DB with Unified Library Support
+    private suspend fun syncTelegramData(onArtProgress: suspend (Int, Int) -> Unit) {
+        Log.i(TAG, "Syncing Telegram songs to main database (Unified Mode)...")
+        try {
+            val rawTelegramSongs = telegramDao.getAllTelegramSongs().first()
+            val telegramSongs = rawTelegramSongs
+                .groupBy { "${it.title.lowercase().trim()}|${it.artist.lowercase().trim()}" }
+                .map { (_, group) ->
+                    group.maxWithOrNull(
+                        compareBy<TelegramSongEntity> { it.filePath.isNotEmpty() && java.io.File(it.filePath).exists() }
+                            .thenBy { it.dateAdded }
+                    ) ?: group.first()
+                }
+            val channels = telegramDao.getAllChannels().first().associateBy { it.chatId }
+            val existingUnifiedTelegramIds = musicDao.getAllTelegramSongIds()
+            
+            if (telegramSongs.isEmpty()) { 
+                if (existingUnifiedTelegramIds.isNotEmpty()) {
+                    musicDao.clearAllTelegramSongs()
+                }
+                Log.d(TAG, "No Telegram songs to sync.")
+                return 
+            }
+
+            // 1. Pre-load Local Data for Merging
+            val existingArtists = musicDao.getAllArtistsListRaw().associate { it.name.trim().lowercase() to it.id }
+            val existingAlbums = musicDao.getAllAlbumsList(emptyList(), false, 0).associate { "${it.title.trim().lowercase()}_${it.artistName.trim().lowercase()}" to it.id }
+            val existingArtistImageUrls = musicDao.getAllArtistsListRaw().associate { it.id to it.imageUrl }
+            val nextArtistId = AtomicLong((musicDao.getMaxArtistId() ?: 0L) + 1)
+            val delimiters = userPreferencesRepository.artistDelimitersFlow.first()
+            val wordDelims = userPreferencesRepository.artistWordDelimitersFlow.first()
+            val useOnlineAlbumArtForTelegram = userPreferencesRepository.telegramUseOnlineAlbumArtFlow.first()
+            val youtubeArtworkByKey = if (useOnlineAlbumArtForTelegram) {
+                musicDao.getSongsBySourceType(SourceType.YOUTUBE)
+                    .asSequence()
+                    .mapNotNull { song ->
+                        val key = telegramOnlineArtworkMatchKey(song.title, song.artistName)
+                        val art = song.albumArtUriString?.takeIf { it.isNotBlank() }
+                        if (key != null && art != null) key to art else null
+                    }
+                    .toMap()
+            } else {
+                emptyMap()
+            }
+
+            val songsToInsert = mutableListOf<SongEntity>()
+            val artistsToInsert = mutableMapOf<Long, ArtistEntity>() // Map to dedup by ID
+            val albumsToInsert = mutableMapOf<Long, AlbumEntity>()   // Map to dedup by ID
+            val crossRefsToInsert = mutableListOf<SongArtistCrossRef>()
+            
+            telegramSongs.forEach { tSong ->
+                val channelName = channels[tSong.chatId]?.title ?: "Telegram Stream"
+                // Synthetic negative ID for Song to check existence, but we want to merge metadata
+                // We use negative IDs for songs to definitively identify them as Telegram-sourced in the DB
+                // This prevents collision with MediaStore numeric IDs.
+                val songId = -(tSong.id.hashCode().toLong().absoluteValue)
+                val finalSongId = if (songId == 0L) -1L else songId
+                
+                // 2. Metadata Refinement (ID3 for Downloaded Files)
+                var realTitle = tSong.title
+                var realArtistName = tSong.artist
+                var realAlbumName = channelName
+                var realDateAdded = tSong.dateAdded
+                var realYear = 0
+                var realTrackNumber = 0
+                var realDiscNumber: Int? = null
+                var realAlbumArtist = "Telegram"
+                var realGenre: String? = null
+                var realLyrics: String? = null
+                var realDuration = tSong.duration
+                var realBitrate: Int? = null
+                var realSampleRate: Int? = null
+                var resolvedAlbumArtUri = tSong.resolveAlbumArtUri()
+                
+                val file = java.io.File(tSong.filePath)
+                if (tSong.filePath.isNotEmpty() && file.exists()) {
+                     try {
+                        AudioMetadataReader.read(file, readArtwork = false)?.let { meta ->
+                            if (!meta.title.isNullOrBlank()) realTitle = meta.title
+                            if (!meta.artist.isNullOrBlank()) realArtistName = meta.artist
+                            if (!meta.album.isNullOrBlank()) realAlbumName = meta.album
+                            if (!meta.albumArtist.isNullOrBlank()) {
+                                realAlbumArtist = meta.albumArtist
+                            } else if (!realArtistName.isBlank()) {
+                                realAlbumArtist = realArtistName
+                            }
+                            if (!meta.genre.isNullOrBlank()) realGenre = meta.genre
+                            if (!meta.lyrics.isNullOrBlank()) realLyrics = meta.lyrics
+                            if (meta.trackNumber != null) realTrackNumber = meta.trackNumber
+                            if (meta.discNumber != null) realDiscNumber = meta.discNumber
+                            if (meta.year != null) realYear = meta.year
+                            if (meta.durationMs != null && meta.durationMs > 0L) realDuration = meta.durationMs
+                            if (meta.bitrate != null && meta.bitrate > 0) realBitrate = meta.bitrate
+                            if (meta.sampleRate != null && meta.sampleRate > 0) realSampleRate = meta.sampleRate
+                        }
+                        resolvedAlbumArtUri = tSong.resolveAlbumArtUri()
+                    } catch (e: Exception) {
+                        // Ignore read errors, fall back to TdApi metadata
+                    }
+                }
+                
+                if (useOnlineAlbumArtForTelegram) {
+                    telegramOnlineArtworkMatchKey(realTitle, realArtistName)
+                        ?.let(youtubeArtworkByKey::get)
+                        ?.let { onlineArt -> resolvedAlbumArtUri = onlineArt }
+                }
+
+                // 3. Multi-Artist Processing
+                val rawArtistName = if (realArtistName.isBlank()) "Unknown Artist" else realArtistName
+                val splitArtists = rawArtistName.splitArtistsByDelimiters(delimiters, wordDelims)
+                
+                // Process Primary Artist (First in list)
+                val primaryArtistName = splitArtists.firstOrNull()?.trim() ?: "Unknown Artist"
+                
+                var primaryArtistId = -1L
+                
+                splitArtists.forEachIndexed { index, individualArtistName ->
+                    val cleanName = individualArtistName.trim()
+                    val lowerName = cleanName.lowercase()
+                    
+                    // Check if artist exists locally (Merge logic)
+                    val existingId = existingArtists[lowerName]
+                    
+                    val finalArtistId = if (existingId != null) {
+                        existingId // Use Positive MediaStore ID
+                    } else {
+                        // Generate consistent negative ID for Telegram-only artist
+                        val synthId = -(cleanName.hashCode().toLong().absoluteValue)
+                        if (synthId == 0L) -1L else synthId
+                    }
+
+                    if (index == 0) primaryArtistId = finalArtistId
+
+                    // Add to Artist Insert Map
+                    if (!artistsToInsert.containsKey(finalArtistId)) {
+                        artistsToInsert[finalArtistId] = ArtistEntity(
+                            id = finalArtistId,
+                            name = cleanName,
+                            trackCount = 0, // Will be recalculated by Room or logic
+                            imageUrl = existingArtistImageUrls[finalArtistId] // Keep existing image if merging
+                        )
+                    }
+
+                    // Add Cross Ref
+                    crossRefsToInsert.add(SongArtistCrossRef(
+                        songId = finalSongId,
+                        artistId = finalArtistId,
+                        isPrimary = (index == 0)
+                    ))
+                }
+
+                // 4. Album Logic
+                // Try to match existing album by Name + Album Artist
+                val albumKey = "${realAlbumName.trim().lowercase()}_${realAlbumArtist.trim().lowercase()}"
+                val existingAlbumId = existingAlbums[albumKey]
+                
+                val finalAlbumId = if (existingAlbumId != null) {
+                    existingAlbumId // Merge with local album
+                } else {
+                    // Synthetic negative ID
+                    val synthId = -(realAlbumName.hashCode().toLong().absoluteValue)
+                    if (synthId == 0L) -1L else synthId
+                }
+                
+                if (!albumsToInsert.containsKey(finalAlbumId)) {
+                     albumsToInsert[finalAlbumId] = AlbumEntity(
+                        id = finalAlbumId,
+                        title = realAlbumName,
+                        artistName = realAlbumArtist, 
+                        artistId = primaryArtistId, // Link to primary song artist (or album artist if we resolved it properly)
+                        songCount = 0,
+                        dateAdded = realDateAdded,
+                        year = realYear,
+                        albumArtUriString = resolvedAlbumArtUri
+                    )
+                }
+
+                // 5. Build Final Song Entity
+                // Build artists JSON from the split artists and their resolved IDs
+                val telegramArtistRefs = splitArtists.mapIndexed { idx, name ->
+                    val cleanName = name.trim()
+                    val lowerName = cleanName.lowercase()
+                    val artId = existingArtists[lowerName]
+                        ?: artistsToInsert.values.find { it.name.equals(cleanName, ignoreCase = true) }?.id
+                        ?: 0L
+                    ArtistRef(id = artId, name = cleanName, isPrimary = idx == 0)
+                }.filter { it.name.isNotEmpty() }
+
+                val songEntity = SongEntity(
+                    id = finalSongId,
+                    title = realTitle,
+                    artistName = rawArtistName, // Store full string for display
+                    artistId = primaryArtistId,
+                    albumName = realAlbumName,
+                    albumId = finalAlbumId,
+                    albumArtist = realAlbumArtist,
+                    duration = realDuration,
+                    contentUriString = "telegram://${tSong.chatId}/${tSong.messageId}",
+                    albumArtUriString = resolvedAlbumArtUri,
+                    filePath = tSong.filePath,
+                    parentDirectoryPath = File(tSong.filePath).parent ?: "/Telegram/$channelName",
+                    dateAdded = tSong.dateAdded,
+                    genre = realGenre,
+                    trackNumber = realTrackNumber,
+                    discNumber = realDiscNumber,
+                    year = realYear,
+                    isFavorite = false,
+                    lyrics = realLyrics,
+                    mimeType = tSong.mimeType,
+                    bitrate = realBitrate,
+                    sampleRate = realSampleRate,
+                    telegramChatId = tSong.chatId,
+                    telegramFileId = tSong.fileId,
+                    artistsJson = serializeArtistRefs(telegramArtistRefs),
+                    sourceType = SourceType.TELEGRAM
+                )
+                songsToInsert.add(songEntity)
+            }
+            
+            // Calculate song counts for the albums we are inserting
+            val albumCounts = songsToInsert.groupingBy { it.albumId }.eachCount()
+
+            val finalAlbums = albumsToInsert.values.map { album ->
+                album.copy(songCount = albumCounts[album.id] ?: 0)
+            }
+            val syncedTelegramSongIds = songsToInsert.map { it.id }.toHashSet()
+            val deletedUnifiedSongIds = existingUnifiedTelegramIds.filterNot { it in syncedTelegramSongIds }
+
+            // Upsert into MusicDao
+            musicDao.incrementalSyncMusicData(
+                songs = songsToInsert,
+                albums = finalAlbums,
+                artists = artistsToInsert.values.toList(),
+                crossRefs = crossRefsToInsert,
+                deletedSongIds = deletedUnifiedSongIds
+            )
+            
+            // 6. Artwork Warmup with Progress
+            // BUGFIX: this used to walk EVERY Telegram song on every run and report per-song
+            // progress, so re-syncing an already-added channel showed a "1 / 1993" progress
+            // dialog. Only songs that are new to the unified library need warming (existing ones
+            // were warmed when first added, and the channel sync already warms in the background).
+            val existingIdSet = existingUnifiedTelegramIds.toHashSet()
+            val artTargets = songsToInsert.asSequence()
+                .filter { it.id !in existingIdSet }
+                .mapNotNull { entity ->
+                    val parts = entity.contentUriString.removePrefix("telegram://").split('/')
+                    val chatId = parts.getOrNull(0)?.toLongOrNull()
+                    val messageId = parts.getOrNull(1)?.toLongOrNull()
+                    if (chatId != null && messageId != null) chatId to messageId else null
+                }
+                .distinct()
+                .toList()
+
+            val totalArt = artTargets.size
+            if (totalArt > 0) Log.i(TAG, "Warming up artwork for $totalArt new Telegram songs...")
+            artTargets.forEachIndexed { index, (chatId, messageId) ->
+                try {
+                    telegramRepository.warmUpArtwork(chatId, messageId)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    // Ignore non-fatal errors
+                }
+                onArtProgress(index + 1, totalArt)
+                if (index % 10 == 0) yield()
+            }
+            
+            Log.i(TAG, "Synced ${songsToInsert.size} Telegram songs and processed $totalArt artworks.")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to sync Telegram data", e)
+        }
+    }
+
+    private suspend fun syncYoutubeData() {
+        Log.i(TAG, "Syncing YouTube songs to main database (Unified Mode)...")
+        try {
+            val settings = youtubeDatastoreRepository.settings.first()
+            val appDatabase = com.unshoo.pixelmusic.data.database.youtube.AppDatabase.getInstance(applicationContext)
+            val isMobile = isMobileNetwork(applicationContext)
+
+            val youtubePlaylistContentChanged = youTubeLibrarySyncManager.syncLikedPlaylists() ?: return
+
+            // 3. Fetch missing genres (rate limited: 10 per sync cycle)
+            if (!isMobile) {
+                try {
+                    appDatabase.songRepository().getSongIdsWithoutGenre(limit = 10).forEach { youtubeId ->
+                        val fetchedGenre = com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.extractGenre(youtubeId)
+                        if (fetchedGenre != null) {
+                            appDatabase.songRepository().updateGenre(youtubeId, fetchedGenre)
+                            val unifiedId = toUnifiedYoutubeSongId(youtubeId)
+                            musicDao.updateSongGenre(unifiedId, fetchedGenre)
+                            Log.i(TAG, "Fetched genre '$fetchedGenre' for YouTube song $youtubeId")
+                        }
+                        kotlinx.coroutines.delay(500)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to fetch and update YouTube genres", e)
+                }
+            } else {
+                Log.i(TAG, "SyncWorker: Mobile data active. Skipping missing genres network fetch.")
+            }
+
+            val existingUnifiedYoutubeIds = musicDao.getAllYoutubeSongIds()
+
+            // Checked before the heavy loads below: when nothing changed (the common case) the old
+            // order still hydrated every playlist with all of its songs plus every downloaded song,
+            // only to return on the next line.
+            if (!youtubePlaylistContentChanged && existingUnifiedYoutubeIds.isNotEmpty()) {
+                Log.d(TAG, "YouTube playlists unchanged; skipping heavy unified YouTube remap.")
+                return
+            }
+
+            val allPlaylists = playlistPreferencesRepository.getPlaylistsOnce()
+            val localPlaylistSongIds = allPlaylists
+                .filter { it.source == "LOCAL" || it.source == "SMART" }
+                .flatMap { it.songIds }
+                .mapNotNull { it.toLongOrNull() }
+                .toSet()
+
+            val youtubePlaylists = appDatabase.playlistRepository().getAllInfo()
+            val downloadedCount = appDatabase.songRepository().getDownloadedSongCount()
+
+            if (youtubePlaylists.isEmpty() && downloadedCount == 0) {
+                if (existingUnifiedYoutubeIds.isNotEmpty()) {
+                    val toDelete = existingUnifiedYoutubeIds.filter { it !in localPlaylistSongIds }
+                    if (toDelete.isNotEmpty()) {
+                        musicDao.deleteSongsAndRelatedData(toDelete)
+                    }
+                }
+                // Also delete all YouTube playlists in the main DB
+                allPlaylists.filter { it.source == "YOUTUBE" }.forEach {
+                    playlistPreferencesRepository.deletePlaylist(it.id)
+                }
+                Log.d(TAG, "No YouTube songs/playlists to sync.")
+                return
+            }
+
+            // Combine all unique songs
+            val allUniqueSongs = appDatabase.songRepository().getPlaylistAndDownloadedSongs()
+
+            val localFavorites = favoritesDao.getFavoriteSongIdsOnce().toSet()
+            val existingSongsMap = if (existingUnifiedYoutubeIds.isNotEmpty()) {
+                buildMap {
+                    existingUnifiedYoutubeIds.chunked(800).forEach { ids ->
+                        musicDao.getSongsByIdsListSimple(ids).associateByTo(this) { it.id }
+                    }
+                }
+            } else {
+                emptyMap()
+            }
+            val libraryMembershipKeys = engagementDao.getAllLibraryMembershipKeys().toSet()
+            val likedAlbumIds = userPreferencesRepository.likedAlbumIdsFlow.first()
+            val songsWithValidAlbums = musicDao.getSongsWithValidAlbumIds().toSet()
+            val localSongFilePaths = musicDao.getDeviceFilePaths().toHashSet()
+
+            val songsToInsert = ArrayList<SongEntity>(allUniqueSongs.size)
+            val artistsToInsert = LinkedHashMap<Long, ArtistEntity>()
+            val albumsToInsert = LinkedHashMap<Long, AlbumEntity>()
+            val crossRefsToInsert = mutableListOf<SongArtistCrossRef>()
+
+            allUniqueSongs.forEach { ySong ->
+                val songId = toUnifiedYoutubeSongId(ySong.youtubeId)
+                val existingSong = existingSongsMap[songId]
+                val artistNames = parseYoutubeArtistNames(ySong.artist)
+                val primaryArtistName = artistNames.firstOrNull() ?: existingSong?.artistName ?: "Unknown Artist"
+                val primaryArtistId = toUnifiedYoutubeArtistId(primaryArtistName)
+
+                artistNames.forEachIndexed { index, artistName ->
+                    val artistId = toUnifiedYoutubeArtistId(artistName)
+                    artistsToInsert.putIfAbsent(
+                        artistId,
+                        ArtistEntity(
+                            id = artistId,
+                            name = artistName,
+                            trackCount = 0,
+                            imageUrl = null
+                        )
+                    )
+                    crossRefsToInsert.add(
+                        SongArtistCrossRef(
+                            songId = songId,
+                            artistId = artistId,
+                            isPrimary = index == 0
+                        )
+                    )
+                }
+
+                // Preserve valid album metadata if ySong doesn't have an album or only has fallback
+                val rawAlbumName = ySong.album?.takeIf { it.isNotBlank() && it != "YouTube Music" && it != "YouTube" }
+                val albumName = rawAlbumName
+                    ?: existingSong?.albumName?.takeIf { it.isNotBlank() && it != "YouTube Music" && it != "YouTube" }
+                    ?: ySong.album?.takeIf { it.isNotBlank() }
+                    ?: "YouTube Music"
+
+                val albumId = if (rawAlbumName != null) {
+                    toUnifiedYoutubeAlbumId(rawAlbumName)
+                } else if (existingSong != null && existingSong.albumId != 0L && existingSong.albumName.isNotBlank() && existingSong.albumName != "YouTube Music" && existingSong.albumName != "YouTube") {
+                    existingSong.albumId
+                } else {
+                    toUnifiedYoutubeAlbumId(albumName)
+                }
+
+                val albumBrowseId = ySong.albumBrowseId ?: existingSong?.albumBrowseId
+                val albumArtist = existingSong?.albumArtist
+                val trackNumber = if (existingSong != null && existingSong.trackNumber > 0) existingSong.trackNumber else 0
+                val year = if (existingSong != null && existingSong.year > 0) existingSong.year else 0
+
+                albumsToInsert.putIfAbsent(
+                    albumId,
+                    AlbumEntity(
+                        id = albumId,
+                        title = albumName,
+                        artistName = primaryArtistName,
+                        artistId = primaryArtistId,
+                        songCount = 0,
+                        dateAdded = existingSong?.dateAdded ?: System.currentTimeMillis(),
+                        year = year,
+                        albumArtUriString = com.unshoo.pixelmusic.data.remote.youtube.upgradeThumbnailUrlToHighQuality(ySong.thumbnailPath ?: ySong.thumbnailHref ?: existingSong?.albumArtUriString)
+                    )
+                )
+
+                // Build artists JSON
+                val youtubeArtistRefs = artistNames.mapIndexed { idx, name ->
+                    ArtistRef(
+                        id = toUnifiedYoutubeArtistId(name),
+                        name = name,
+                        isPrimary = idx == 0
+                    )
+                }
+
+                val durationMs = parseDurationStringToMillis(ySong.duration).takeIf { it > 0L } ?: (existingSong?.duration ?: 0L)
+
+                songsToInsert.add(
+                    SongEntity(
+                        id = songId,
+                        title = ySong.title.ifBlank { existingSong?.title ?: "" },
+                        artistName = ySong.artist.ifBlank { existingSong?.artistName ?: primaryArtistName },
+                        artistId = primaryArtistId,
+                        albumArtist = albumArtist,
+                        albumName = albumName,
+                        albumId = albumId,
+                        contentUriString = "youtube://${ySong.youtubeId}",
+                        albumArtUriString = com.unshoo.pixelmusic.data.remote.youtube.upgradeThumbnailUrlToHighQuality(ySong.thumbnailPath ?: ySong.thumbnailHref ?: existingSong?.albumArtUriString),
+                        duration = durationMs,
+                        genre = ySong.genre?.takeIf { it.isNotBlank() } ?: existingSong?.genre?.takeIf { it.isNotBlank() } ?: YOUTUBE_GENRE,
+                        filePath = ySong.audioFilePath ?: existingSong?.filePath ?: "",
+                        parentDirectoryPath = run {
+                            val effPath = ySong.audioFilePath ?: existingSong?.filePath.orEmpty()
+                            when {
+                                effPath.isNotBlank() && effPath in localSongFilePaths -> YOUTUBE_PARENT_DIRECTORY
+                                !ySong.audioFilePath.isNullOrBlank() -> java.io.File(ySong.audioFilePath).parent ?: YOUTUBE_PARENT_DIRECTORY
+                                !existingSong?.filePath.isNullOrBlank() -> existingSong.filePath.let { java.io.File(it).parent } ?: YOUTUBE_PARENT_DIRECTORY
+                                else -> YOUTUBE_PARENT_DIRECTORY
+                            }
+                        },
+                        isFavorite = songId in localFavorites || existingSong?.isFavorite == true,
+                        lyrics = existingSong?.lyrics,
+                        trackNumber = trackNumber,
+                        year = year,
+                        dateAdded = existingSong?.dateAdded ?: System.currentTimeMillis(),
+                        mimeType = "audio/opus",
+                        bitrate = existingSong?.bitrate,
+                        sampleRate = existingSong?.sampleRate,
+                        telegramChatId = null,
+                        telegramFileId = null,
+                        artistsJson = serializeArtistRefs(youtubeArtistRefs),
+                        sourceType = SourceType.YOUTUBE,
+                        albumBrowseId = albumBrowseId
+                    )
+                )
+            }
+
+            val albumCounts = songsToInsert.groupingBy { it.albumId }.eachCount()
+            val finalAlbums = albumsToInsert.values.map { album ->
+                album.copy(songCount = albumCounts[album.id] ?: 0)
+            }
+
+            val currentUnifiedSongIds = songsToInsert.map { it.id }.toSet()
+            val deletedUnifiedSongIds = existingUnifiedYoutubeIds.filter { songId ->
+                val existing = existingSongsMap[songId]
+                val isProtected = songId in currentUnifiedSongIds ||
+                    songId in localPlaylistSongIds ||
+                    songId in localFavorites ||
+                    songId in songsWithValidAlbums ||
+                    existing?.isFavorite == true ||
+                    (existing != null && existing.albumName.isNotBlank() && existing.albumName != "YouTube Music" && existing.albumName != "YouTube") ||
+                    (existing?.albumBrowseId != null && existing.albumBrowseId in likedAlbumIds) ||
+                    songId.toString() in libraryMembershipKeys ||
+                    (existing != null && existing.contentUriString in libraryMembershipKeys) ||
+                    ("youtube_" + (existing?.contentUriString?.removePrefix("youtube://") ?: "")) in libraryMembershipKeys
+                !isProtected
+            }
+
+            musicDao.incrementalSyncMusicData(
+                songs = songsToInsert,
+                albums = finalAlbums,
+                artists = artistsToInsert.values.toList(),
+                crossRefs = crossRefsToInsert,
+                deletedSongIds = deletedUnifiedSongIds
+            )
+
+            // Sync YouTube Playlists to user preferences/database
+            val syncedPlaylistIds = youtubePlaylists.mapTo(HashSet()) { it.id.removePrefix("VL") }
+
+            // Delete orphaned synced playlists
+            allPlaylists.filter { it.source == "YOUTUBE" && it.id.removePrefix("VL") !in syncedPlaylistIds }.forEach {
+                playlistPreferencesRepository.deletePlaylist(it.id)
+            }
+
+            // Upsert actual YouTube playlists
+            youtubePlaylists.forEach { playlist ->
+                val playlistSongIds = appDatabase.playlistRepository().getOrderedSongIds(playlist.id).map { "youtube_$it" }
+                val rawCover = (playlist.coverPath ?: playlist.coverHref).takeIf { it.isNotBlank() }
+                val targetCoverUri = com.unshoo.pixelmusic.data.remote.youtube.upgradeThumbnailUrlToHighQuality(rawCover)
+                    ?.takeIf { it.isNotBlank() }
+
+                // Check if already exists in main database to avoid overwriting user edits or custom playlist attributes
+                val existing = allPlaylists.find { it.id == playlist.id.removePrefix("VL") }
+                if (existing == null) {
+                    playlistPreferencesRepository.createPlaylist(
+                        name = playlist.title,
+                        songIds = playlistSongIds,
+                        coverImageUri = targetCoverUri,
+                        customId = playlist.id,
+                        source = "YOUTUBE"
+                    )
+                } else {
+                    val hasUserCover = playlistPreferencesRepository.hasCustomCoverOverride(existing.id)
+                    val desiredCover = if (hasUserCover) existing.coverImageUri else (targetCoverUri ?: existing.coverImageUri)
+                    val isUnchanged = existing.name == playlist.title &&
+                        existing.songIds == playlistSongIds &&
+                        existing.coverImageUri == desiredCover
+                    if (!isUnchanged) {
+                        playlistPreferencesRepository.updatePlaylist(
+                            existing.copy(
+                                name = playlist.title,
+                                songIds = playlistSongIds,
+                                coverImageUri = desiredCover
+                            ),
+                            isUserCustomization = false
+                        )
+                    }
+                }
+            }
+
+            // 4. Optional two-way Playlist Sync (Sync local created playlists to YouTube)
+            try {
+                val uploadSyncEnabled = userPreferencesRepository.youtubePlaylistUploadSyncEnabledFlow.first()
+                if (settings.cookies.raw.isNotBlank() && uploadSyncEnabled) {
+                    val remotePlaylists = YoutubePlaylistDataSource().retrieveAll(settings)
+                    val localPlaylists = allPlaylists.filter { it.source == "LOCAL" || it.source == "SMART" }
+                    
+                    localPlaylists.forEach { localPlaylist ->
+                        val playlistSongIds = localPlaylist.songIds.map { id ->
+                            when {
+                                id.startsWith("youtube_") -> toUnifiedYoutubeSongId(id.removePrefix("youtube_"))
+                                else -> id.toLongOrNull()
+                            }
+                        }.filterNotNull()
+                        if (playlistSongIds.isNotEmpty()) {
+                            val playlistSongs = musicDao.getSongsByIdsListSimple(playlistSongIds)
+                            val localYoutubeVideoIds = playlistSongs
+                                .filter { it.sourceType == SourceType.YOUTUBE }
+                                .map { it.contentUriString.removePrefix("youtube://") }
+                                .filter { it.isNotBlank() }
+                            
+                            if (localYoutubeVideoIds.isNotEmpty()) {
+                                val matchingRemote = remotePlaylists.find { it.title.equals(localPlaylist.name, ignoreCase = true) }
+                                if (matchingRemote == null) {
+                                    Log.i(TAG, "Creating remote YouTube playlist '${localPlaylist.name}' with ${localYoutubeVideoIds.size} songs...")
+                                    try {
+                                        val result = YouTube.createPlaylist(localPlaylist.name)
+                                        if (result.isSuccess) {
+                                            val remotePlaylistId = result.getOrThrow()
+                                            localYoutubeVideoIds.forEach { videoId ->
+                                                YouTube.addToPlaylist(remotePlaylistId, videoId)
+                                            }
+                                            Log.i(TAG, "Successfully created remote YouTube playlist: $remotePlaylistId")
+                                        } else {
+                                            Log.e(TAG, "Failed to create remote YouTube playlist", result.exceptionOrNull())
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Failed to create remote YouTube playlist", e)
+                                    }
+                                } else {
+                                    // Fetch current remote playlist songs to avoid adding duplicates
+                                    try {
+                                        val emptyPlaylist = com.unshoo.pixelmusic.data.model.youtube.Playlist(matchingRemote, emptyList())
+                                        val fullPlaylist = YoutubePlaylistDataSource().retrieveOne(emptyPlaylist, settings)
+                                        val remoteSongVideoIds = fullPlaylist.songs.map { it.youtubeId }.toSet()
+                                        val missingVideoIds = localYoutubeVideoIds.filter { it !in remoteSongVideoIds }
+                                        
+                                        if (missingVideoIds.isNotEmpty()) {
+                                            Log.i(TAG, "Adding ${missingVideoIds.size} missing songs to remote YouTube playlist '${localPlaylist.name}'...")
+                                            missingVideoIds.forEach { videoId ->
+                                                YouTube.addToPlaylist(matchingRemote.id, videoId)
+                                            }
+                                        }
+
+                                        // Sync deletions back to YouTube
+                                        val deletedVideoIds = remoteSongVideoIds - localYoutubeVideoIds.toSet()
+                                        if (deletedVideoIds.isNotEmpty()) {
+                                            Log.i(TAG, "Removing ${deletedVideoIds.size} deleted songs from remote YouTube playlist '${localPlaylist.name}'...")
+                                            deletedVideoIds.forEach { videoId ->
+                                                val setVideoIds = YouTube.playlistEntrySetVideoIds(matchingRemote.id, videoId).getOrNull() ?: emptyList()
+                                                setVideoIds.forEach { setVideoId ->
+                                                    YouTube.removeFromPlaylist(matchingRemote.id, videoId, setVideoId)
+                                                }
+                                            }
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Failed to sync songs to existing remote YouTube playlist", e)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to perform two-way YouTube playlist sync", e)
+            }
+
+            // 5. Sync YouTube subscribed artists
+            try {
+                if (settings.cookies.raw.isNotBlank()) {
+                    val artistsJson = com.unshoo.pixelmusic.data.remote.youtube.YoutubeRequestHelper.browse("FEmusic_library_corpus_artists", settings)
+                    val remoteArtists = com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.extractAccountArtists(artistsJson, settings)
+                    
+                    val localArtistIdsToSubscribe = mutableListOf<String>()
+                    val artistEntitiesToInsert = mutableListOf<ArtistEntity>()
+                    remoteArtists.forEach { remoteArtist ->
+                        val channelId = remoteArtist.id
+                        val artistId = toUnifiedYoutubeArtistId(remoteArtist.name)
+                        
+                        // Insert artist into db
+                        val artistEntity = ArtistEntity(
+                            id = artistId,
+                            name = remoteArtist.name,
+                            trackCount = 0,
+                            imageUrl = remoteArtist.thumbnailUrl,
+                            channelId = channelId
+                        )
+                        artistEntitiesToInsert.add(artistEntity)
+                        
+                        localArtistIdsToSubscribe.add(channelId)
+                        localArtistIdsToSubscribe.add(artistId.toString())
+                    }
+                    
+                    if (artistEntitiesToInsert.isNotEmpty()) {
+                        musicDao.insertArtists(artistEntitiesToInsert)
+                        val memberships = artistEntitiesToInsert.map {
+                            com.unshoo.pixelmusic.data.database.LibraryMembershipEntity(
+                                songKey = "artist_${it.id}",
+                                firstPlayedTimestamp = System.currentTimeMillis()
+                            )
+                        }
+                        engagementDao.insertLibraryMemberships(memberships)
+                    }
+                    
+                    // Batch subscribe in preferences
+                    if (localArtistIdsToSubscribe.isNotEmpty()) {
+                        val currentSubscribed = userPreferencesRepository.subscribedArtistIdsFlow.first()
+                        val newSet = currentSubscribed + localArtistIdsToSubscribe
+                        // Single DataStore transaction instead of one edit per artist. This avoids
+                        // a burst of preference emissions and UI invalidations during online sync.
+                        userPreferencesRepository.setSubscribedArtistIds(newSet)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to sync YouTube subscribed artists", e)
+            }
+
+            Log.i(TAG, "Synced ${songsToInsert.size} YouTube songs and ${youtubePlaylists.size} playlists.")
+            try {
+                musicDao.cleanupDuplicateYoutubeFolderEntries()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to cleanup duplicate YouTube folder entries: ${e.message}")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to sync YouTube data", e)
+        }
+    }
+
+    private fun telegramOnlineArtworkMatchKey(title: String, artist: String): String? {
+        val normalizedTitle = title.normalizeMetadataTextOrEmpty().lowercase().trim()
+        val normalizedArtist = artist.normalizeMetadataTextOrEmpty().lowercase().trim()
+        if (normalizedTitle.isBlank() || normalizedArtist.isBlank()) return null
+        return "$normalizedTitle|$normalizedArtist"
+    }
+
+    private fun parseYoutubeArtistNames(rawArtist: String): List<String> {
+        if (rawArtist.isBlank()) return listOf("Unknown Artist")
+        // Split on common separators. Include " and " (with word-boundary spaces) to handle
+        // natural-language artist lists like "Armaan Khan and Sameer Khan".
+        val parsed = rawArtist
+            .split(Regex("\\s*[,/&;+、]\\s*|\\s+and\\s+", RegexOption.IGNORE_CASE))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return if (parsed.isEmpty()) listOf("Unknown Artist") else parsed
+    }
+
+    private fun toUnifiedYoutubeSongId(youtubeId: String): Long =
+        YouTubeIdUtils.toUnifiedYoutubeSongId(youtubeId)
+
+    private fun toUnifiedYoutubeAlbumId(albumName: String): Long =
+        YouTubeIdUtils.toUnifiedYoutubeAlbumId(albumName)
+
+    private fun toUnifiedYoutubeArtistId(artistName: String): Long =
+        YouTubeIdUtils.toUnifiedYoutubeArtistId(artistName)
+
+    private fun parseDurationStringToMillis(durationStr: String): Long {
+        if (durationStr.isBlank()) return 0L
+        val parts = durationStr.split(":")
+        var seconds = 0L
+        try {
+            when (parts.size) {
+                1 -> {
+                    val raw = parts[0].toLongOrNull() ?: 0L
+                    seconds = if (raw >= 1000L) raw / 1000L else raw
+                }
+                2 -> seconds = (parts[0].toLongOrNull() ?: 0L) * 60 + (parts[1].toLongOrNull() ?: 0L)
+                3 -> seconds = (parts[0].toLongOrNull() ?: 0L) * 3600 + (parts[1].toLongOrNull() ?: 0L) * 60 + (parts[2].toLongOrNull() ?: 0L)
+            }
+        } catch (e: Exception) {
+            // ignore
+        }
+        return seconds * 1000
+    }
+
+    private fun isMobileNetwork(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+    }
+}

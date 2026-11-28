@@ -1,0 +1,90 @@
+package com.unshoo.pixelmusic.data.media
+
+import android.content.Context
+import androidx.media3.common.MediaItem
+import com.unshoo.pixelmusic.R
+import com.unshoo.pixelmusic.data.model.Song
+import com.unshoo.pixelmusic.utils.LocalArtworkUri
+import com.unshoo.pixelmusic.utils.MediaItemBuilder
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Helper to map MediaItem to Song.
+ * Note: This does NOT have access to the full song library master list,
+ * so it should be used for strictly metadata-based mapping or fallback.
+ * The ViewModel should try lookup by ID first.
+ */
+@Singleton
+class MediaMapper @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+    fun resolveSongFromMediaItem(mediaItem: MediaItem): Song? {
+        val metadata = mediaItem.mediaMetadata
+        val extras = metadata.extras
+        // extras are lazily populated in some cases, or we rely on localConfiguration
+        val rawMediaId = mediaItem.mediaId
+        val bareMediaId = if (rawMediaId.startsWith("song:")) rawMediaId.removePrefix("song:") else rawMediaId
+        val contentUri = extras?.getString(MediaItemBuilder.EXTERNAL_EXTRA_CONTENT_URI)
+            ?: mediaItem.localConfiguration?.uri?.toString()
+            ?: if (bareMediaId.startsWith("-15")) {
+                "youtube://$bareMediaId"
+            } else if (bareMediaId.startsWith("youtube_")) {
+                "youtube://${bareMediaId.removePrefix("youtube_")}"
+            } else {
+                ""
+            }
+
+        val title = metadata.title?.toString()?.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.unknown_song_title)
+        val artist = metadata.artist?.toString()?.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.unknown_artist)
+        val album = extras?.getString(MediaItemBuilder.EXTERNAL_EXTRA_ALBUM)?.takeIf { it.isNotBlank() }
+            ?: metadata.albumTitle?.toString()?.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.unknown_album)
+        val albumId = -1L
+        val duration = extras?.getLong(MediaItemBuilder.EXTERNAL_EXTRA_DURATION) ?: 0L
+        val dateAdded = extras?.getLong(MediaItemBuilder.EXTERNAL_EXTRA_DATE_ADDED) ?: System.currentTimeMillis()
+        val filePath = extras?.getString(MediaItemBuilder.EXTERNAL_EXTRA_FILE_PATH)
+            ?.takeIf { it.isNotBlank() }
+            ?: mediaItem.localConfiguration?.uri
+                ?.takeIf { it.scheme.equals("file", ignoreCase = true) }
+                ?.path
+                .orEmpty()
+        val id = bareMediaId
+
+        val resolvedYoutubeId = if (id.startsWith("youtube_")) {
+            id.removePrefix("youtube_")
+        } else if (contentUri.startsWith("youtube://")) {
+            val yId = contentUri.removePrefix("youtube://")
+            if (yId.startsWith("-15")) null else yId
+        } else {
+            null
+        }
+
+        // Note: This creates a partial Song object.
+        // Some fields like path, genre, year might be missing if not in extras.
+        val rawArt = metadata.artworkUri?.toString()?.takeIf { it.isNotBlank() }
+            ?: extras?.getString(MediaItemBuilder.EXTERNAL_EXTRA_ALBUM_ART)?.takeIf { it.isNotBlank() }
+        val effectiveAlbumArtUri = MediaItemBuilder.resolveArtworkUri(rawArt, bareMediaId, resolvedYoutubeId)
+
+        return Song(
+            id = id,
+            title = title,
+            artist = artist,
+            artistId = -1L, // unknown from just MediaItem typically
+            album = album,
+            albumId = albumId,
+            path = filePath,
+            contentUriString = contentUri,
+            albumArtUriString = effectiveAlbumArtUri,
+            duration = duration,
+            dateAdded = dateAdded,
+            mimeType = null, 
+            bitrate = null,
+            sampleRate = null,
+            youtubeId = resolvedYoutubeId
+        )
+    }
+}
