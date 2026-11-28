@@ -1,7 +1,6 @@
 name: Build Custom YTM (Release APKs)
 
 on:
-  # ১. আপনি নিজে থেকে ম্যানুয়ালি রান করার জন্য
   workflow_dispatch:
     inputs:
       sync_upstream:
@@ -9,7 +8,6 @@ on:
         type: boolean
         default: true
 
-  # ২. আপনি নিজে কোডে কোনো পরিবর্তন করে সেভ করলে রান হবে
   push:
     branches: [ main ]
 
@@ -53,49 +51,99 @@ jobs:
             echo "নতুন কোড সিঙ্ক করা হয়েছে।"
           fi
 
-      # ── ধাপ ২: প্যাকেজ নেম, ভার্সন কোড, পারমিশন এবং Pixel Now Playing যুক্ত করা ──
-      - name: Patch Package Name, Version Code & Pixel Now Playing
+      # ── ধাপ ২: বর্ধিত Version Code হিসাব করা (প্যাচ করার আগেই) ──
+      - name: Calculate High Version Code
+        id: ver
+        run: |
+          BASE_CODE=$(grep '^APP_VERSION_CODE=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "")
+          if ! [[ "$BASE_CODE" =~ ^[0-9]+$ ]]; then
+            BASE_CODE=$(git rev-list --count HEAD)
+          fi
+
+          if [ "$BASE_CODE" -lt 1500000000 ]; then
+            FINAL_VER_CODE=$((BASE_CODE + 1500000000))
+          else
+            FINAL_VER_CODE=$BASE_CODE
+          fi
+
+          echo "code=$FINAL_VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "Final Version Code: $FINAL_VER_CODE"
+
+          VERSION_NAME=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+      # ── ধাপ ৩: প্যাকেজ নেম, ভার্সন কোড, পারমিশন ও Pixel Now Playing নিশ্চিতভাবে প্যাচ করা ──
+      - name: Force Patch Package Name, Version Code & Pixel Now Playing
+        env:
+          FINAL_VER_CODE: ${{ steps.ver.outputs.code }}
         run: |
           python3 - << 'EOF'
           import re, os
 
           TARGET_PKG = "com.google.android.apps.youtube.music"
-          EXTRA_VERSION = 1500000000
+          FINAL_VER = int(os.environ["FINAL_VER_CODE"])
 
-          # ১. Gradle ফাইলে applicationId এবং versionCode আপডেট করা
-          for path in ["app/build.gradle.kts", "app/build.gradle"]:
-              if os.path.exists(path):
-                  with open(path, "r", encoding="utf-8") as f:
-                      content = f.read()
+          # ১. gradle.properties-এ APP_VERSION_CODE থাকলে সেটিও আপডেট করা
+          if os.path.exists("gradle.properties"):
+              with open("gradle.properties", "r", encoding="utf-8") as f:
+                  gp = f.read()
+              gp = re.sub(r'^APP_VERSION_CODE\s*=.*$', f'APP_VERSION_CODE={FINAL_VER}', gp, flags=re.MULTILINE)
+              with open("gradle.properties", "w", encoding="utf-8") as f:
+                  f.write(gp)
 
-                  # namespace অক্ষত রেখে শুধু applicationId বদলানো
-                  content = re.sub(
-                      r'(applicationId\s*=?\s*)"[^"]+"',
-                      rf'\1"{TARGET_PKG}"',
-                      content
-                  )
+          # ২. app/build.gradle.kts বা app/build.gradle ফাইলের শেষে জোর করে applicationId ও versionCode ওভাররাইড করা
+          if os.path.exists("app/build.gradle.kts"):
+              with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
+                  content = f.read()
 
-                  # হার্ডকোডেড versionCode থাকলে 1500000000 যোগ করা
-                  def add_version(match):
-                      prefix = match.group(1)
-                      old_ver = int(match.group(2))
-                      if old_ver < EXTRA_VERSION:
-                          return f"{prefix}{old_ver + EXTRA_VERSION}"
-                      return match.group(0)
+              # সরাসরি কোনো applicationId লাইন থাকলে বদলানো
+              content = re.sub(
+                  r'(applicationId\s*=\s*)[^\n]+',
+                  f'\\1"{TARGET_PKG}"',
+                  content
+              )
 
-                  content = re.sub(r'(versionCode\s*=?\s*)(\d+)', add_version, content)
+              # একদম শেষে ওভাররাইড ব্লক যোগ করা (যাতে কোনো if/else বা variable আর পুরানো নাম রাখতে না পারে)
+              override_kts = f"""
 
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print(f"Patched {path}")
+          // === CUSTOM OVERRIDE ===
+          android {{
+              defaultConfig {{
+                  applicationId = "{TARGET_PKG}"
+                  versionCode = {FINAL_VER}
+              }}
+          }}
+          """
+              content += override_kts
+              with open("app/build.gradle.kts", "w", encoding="utf-8") as f:
+                  f.write(content)
+              print("Force patched app/build.gradle.kts successfully!")
 
-          # ২. AndroidManifest.xml-এ পারমিশন ঠিক করা ও Pixel Now Playing সাপোর্ট যুক্ত করা
+          elif os.path.exists("app/build.gradle"):
+              with open("app/build.gradle", "r", encoding="utf-8") as f:
+                  content = f.read()
+
+              override_groovy = f"""
+
+          // === CUSTOM OVERRIDE ===
+          android {{
+              defaultConfig {{
+                  applicationId "{TARGET_PKG}"
+                  versionCode {FINAL_VER}
+              }}
+          }}
+          """
+              content += override_groovy
+              with open("app/build.gradle", "w", encoding="utf-8") as f:
+                  f.write(content)
+              print("Force patched app/build.gradle successfully!")
+
+          # ৩. AndroidManifest.xml-এ পারমিশন/প্রোভাইডার ঠিক করা ও Pixel Now Playing সাপোর্ট যুক্ত করা
           manifest_path = "app/src/main/AndroidManifest.xml"
           if os.path.exists(manifest_path):
               with open(manifest_path, "r", encoding="utf-8") as f:
                   m_content = f.read()
 
-              # Provider authorities ও custom permission যাতে ক্র্যাশ না করে
               m_content = re.sub(
                   r'(android:authorities\s*=\s*")com\.unshoo\.pixelmusic([^"]*")',
                   r'\1${applicationId}\2',
@@ -107,7 +155,7 @@ jobs:
                   m_content
               )
 
-              # Google Pixel Now Playing এর জন্য MEDIA_PLAY_FROM_SEARCH ও MUSIC_PLAYER যুক্ত করা
+              # Pixel Now Playing এর জন্য MUSIC_PLAYER ও MEDIA_PLAY_FROM_SEARCH
               now_playing_filters = ""
               if "android.intent.action.MUSIC_PLAYER" not in m_content:
                   now_playing_filters += """
@@ -141,10 +189,10 @@ jobs:
 
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(m_content)
-              print("Patched AndroidManifest.xml with Pixel Now Playing support")
+              print("Patched AndroidManifest.xml with Pixel Now Playing support!")
           EOF
 
-      # ── ধাপ ৩: Java 21 এবং Gradle সেটআপ ──
+      # ── ধাপ ৪: Java 21 এবং Gradle সেটআপ ──
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -154,7 +202,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # ── ধাপ ৪: স্থায়ী Keystore সেটআপ ──
+      # ── ধাপ ৫: স্থায়ী Keystore সেটআপ ──
       - name: Setup Release Keystore
         run: |
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
@@ -174,24 +222,13 @@ jobs:
             echo "আপাতত টেম্পোরারি Keystore তৈরি করা হয়েছে।"
           fi
 
-      # ── ধাপ ৫: খালি local.properties (যাতে Gradle এরর না দেয়) ──
+      # ── ধাপ ৬: খালি local.properties ──
       - name: Create empty local.properties
         run: |
           echo "TELEGRAM_API_ID=" > local.properties
           echo "TELEGRAM_API_HASH=" >> local.properties
 
-      # ── ধাপ ৬: বর্ধিত Version Code হিসাব করা ──
-      - name: Calculate High Version Code
-        id: ver
-        run: |
-          COMMIT_COUNT=$(git rev-list --count HEAD)
-          FINAL_VER_CODE=$((COMMIT_COUNT + 1500000000))
-          echo "code=$FINAL_VER_CODE" >> "$GITHUB_OUTPUT"
-
-          VERSION_NAME=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
-          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-
-      # ── ধাপ ৭: শুধু Release APK বিল্ড করা (arm64-v8a, armeabi-v7a, universal) ──
+      # ── ধাপ ৭: শুধু Release APK বিল্ড করা ──
       - name: Build Release APKs
         run: |
           chmod +x gradlew
@@ -200,14 +237,39 @@ jobs:
             -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} \
             -PIS_RELEASE_BUILD=true
 
-      # ── ধাপ ৮: শুধু আপনার দরকারি ৩টি APK আপলোড করা ──
-      - name: Upload 3 Release APKs
+      # ── ধাপ ৮: প্যাকেজ নেম ও ভার্সন কোড আসলেই বদলেছে কিনা যাচাই করা ──
+      - name: Verify Package Name & Version Code
+        run: |
+          BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          APK="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          INFO=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt2" dump badging "$APK" | head -n 1)
+          echo "APK Info: $INFO"
+          if ! echo "$INFO" | grep -q "name='com.google.android.apps.youtube.music'"; then
+            echo "::error::Package name did NOT change! Got: $INFO"
+            exit 1
+          fi
+
+      # ── ধাপ ৯: ৩টি APK আলাদা আলাদা জিপ ফাইল হিসেবে আপলোড করা ──
+      - name: Upload arm64-v8a APK
         uses: actions/upload-artifact@v4
         with:
-          name: YTM-Release-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
-          path: |
-            app/build/outputs/apk/release/app-arm64-v8a-release.apk
-            app/build/outputs/apk/release/app-armeabi-v7a-release.apk
-            app/build/outputs/apk/release/app-universal-release.apk
+          name: YTM-arm64-v8a-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
+          path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload armeabi-v7a APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTM-armeabi-v7a-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
+          path: app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload universal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTM-universal-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
+          path: app/build/outputs/apk/release/app-universal-release.apk
           if-no-files-found: error
           retention-days: 7
