@@ -1,0 +1,219 @@
+name: Build Custom YTM (ARM64 Release & Debug)
+
+on:
+  # ১. আপনি নিজে থেকে ম্যানুয়ালি রান করার জন্য
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: 'মূল রিপোজিটরি (ThePixelMusic) থেকে নতুন কোড আনবেন?'
+        type: boolean
+        default: true
+
+  # ২. আপনি নিজে কোডে কোনো পরিবর্তন করে সেভ করলে রান হবে
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout own repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ── ধাপ ১: মূল রিপোজিটরি থেকে কোড আনা (ওদের .github ফোল্ডার বাদ দিয়ে) ──
+      - name: Sync code from ThePixelMusic
+        if: github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true
+        run: |
+          UPSTREAM_URL="https://github.com/ianshulyadav/ThePixelMusic.git"
+          git clone --depth 1 "$UPSTREAM_URL" upstream_temp
+
+          rsync -av --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='upstream_temp' \
+            upstream_temp/ ./
+
+          rm -rf upstream_temp
+
+          git config user.name "GitHub Action"
+          git config user.email "action@github.com"
+          git add .
+
+          if git diff --staged --quiet; then
+            echo "কোনো নতুন আপডেট নেই, বর্তমান কোড দিয়েই বিল্ড হবে।"
+          else
+            git commit -m "Sync upstream code"
+            git push
+            echo "নতুন কোড সিঙ্ক করা হয়েছে।"
+          fi
+
+      # ── ধাপ ২: প্যাকেজ নেম, ভার্সন কোড, পারমিশন এবং Pixel Now Playing যুক্ত করা ──
+      - name: Patch Package Name, Version Code & Pixel Now Playing
+        run: |
+          python3 - << 'EOF'
+          import re, os
+
+          TARGET_PKG = "com.google.android.apps.youtube.music"
+          EXTRA_VERSION = 1500000000
+
+          # ১. Gradle ফাইলে applicationId এবং versionCode আপডেট করা
+          for path in ["app/build.gradle.kts", "app/build.gradle"]:
+              if os.path.exists(path):
+                  with open(path, "r", encoding="utf-8") as f:
+                      content = f.read()
+
+                  # namespace অক্ষত রেখে শুধু applicationId বদলানো
+                  content = re.sub(
+                      r'(applicationId\s*=?\s*)"[^"]+"',
+                      rf'\1"{TARGET_PKG}"',
+                      content
+                  )
+
+                  # হার্ডকোডেড versionCode থাকলে 1500000000 যোগ করা
+                  def add_version(match):
+                      prefix = match.group(1)
+                      old_ver = int(match.group(2))
+                      if old_ver < EXTRA_VERSION:
+                          return f"{prefix}{old_ver + EXTRA_VERSION}"
+                      return match.group(0)
+
+                  content = re.sub(r'(versionCode\s*=?\s*)(\d+)', add_version, content)
+
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(content)
+                  print(f"Patched {path}")
+
+          # ২. AndroidManifest.xml-এ পারমিশন ঠিক করা ও Pixel Now Playing সাপোর্ট যুক্ত করা
+          manifest_path = "app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  m_content = f.read()
+
+              # Provider authorities ও custom permission যাতে ক্র্যাশ না করে
+              m_content = re.sub(
+                  r'(android:authorities\s*=\s*")com\.unshoo\.pixelmusic([^"]*")',
+                  r'\1${applicationId}\2',
+                  m_content
+              )
+              m_content = re.sub(
+                  r'(<(?:uses-)?permission[^>]*android:name\s*=\s*")com\.unshoo\.pixelmusic([^"]*")',
+                  r'\1${applicationId}\2',
+                  m_content
+              )
+
+              # Google Pixel Now Playing এর জন্য MEDIA_PLAY_FROM_SEARCH ও MUSIC_PLAYER যুক্ত করা
+              now_playing_filters = ""
+              if "android.intent.action.MUSIC_PLAYER" not in m_content:
+                  now_playing_filters += """
+            <intent-filter>
+                <action android:name="android.intent.action.MUSIC_PLAYER" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>"""
+
+              if "android.media.action.MEDIA_PLAY_FROM_SEARCH" not in m_content:
+                  now_playing_filters += """
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>"""
+
+              if now_playing_filters:
+                  m_content = re.sub(
+                      r'(<activity[^>]*MainActivity[^>]*>)',
+                      r'\1' + now_playing_filters,
+                      m_content,
+                      count=1
+                  )
+
+              # Launcher-এ APP_MUSIC ক্যাটাগরি যুক্ত করা
+              if "android.intent.category.APP_MUSIC" not in m_content:
+                  m_content = re.sub(
+                      r'(<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*/>)',
+                      r'\1\n                <category android:name="android.intent.category.APP_MUSIC" />',
+                      m_content
+                  )
+
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(m_content)
+              print("Patched AndroidManifest.xml with Pixel Now Playing support")
+          EOF
+
+      # ── ধাপ ৩: Java 21 এবং Gradle সেটআপ ──
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # ── ধাপ ৪: Keystore (সিক্রেট না থাকলে অটোমেটিক টেম্পোরারি সিগনেচার বানাবে) ──
+      - name: Setup Release Keystore
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > vz-pixelmusic.jks
+            echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}" > keystore.properties
+            echo "keyAlias=${{ secrets.KEY_ALIAS }}" >> keystore.properties
+            echo "keyPassword=${{ secrets.KEY_PASSWORD }}" >> keystore.properties
+            echo "আপনার স্থায়ী Keystore ব্যবহার করা হচ্ছে।"
+          else
+            keytool -genkey -v -keystore vz-pixelmusic.jks \
+              -alias tempkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass temppass123 -keypass temppass123 \
+              -dname "CN=CustomYTM, OU=Personal, O=Personal, L=IN, S=WB, C=IN"
+            echo "storePassword=temppass123" > keystore.properties
+            echo "keyAlias=tempkey" >> keystore.properties
+            echo "keyPassword=temppass123" >> keystore.properties
+            echo "আপাতত টেম্পোরারি Keystore তৈরি করা হয়েছে।"
+          fi
+
+      # ── ধাপ ৫: খালি local.properties (যাতে Gradle এরর না দেয়) ──
+      - name: Create empty local.properties
+        run: |
+          echo "TELEGRAM_API_ID=" > local.properties
+          echo "TELEGRAM_API_HASH=" >> local.properties
+
+      # ── ধাপ ৬: বর্ধিত Version Code হিসাব করা ──
+      - name: Calculate High Version Code
+        id: ver
+        run: |
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          FINAL_VER_CODE=$((COMMIT_COUNT + 1500000000))
+          echo "code=$FINAL_VER_CODE" >> "$GITHUB_OUTPUT"
+
+          VERSION_NAME=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+      # ── ধাপ ৭: শুধু ARM64-v8a Release এবং Debug APK বিল্ড করা ──
+      - name: Build ARM64 Release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease \
+            -Ppixelmusic.enableAbiSplits=true \
+            -Ppixelmusic.onlyArm64=true \
+            -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} \
+            -PIS_RELEASE_BUILD=true
+
+      - name: Build ARM64 Debug APK
+        run: |
+          ./gradlew :app:assembleDebug \
+            -Ppixelmusic.enableAbiSplits=true \
+            -Ppixelmusic.onlyArm64=true \
+            -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }}
+
+      # ── ধাপ ৮: APK দুটি ডাউনলোডের জন্য আপলোড করা ──
+      - name: Upload Release & Debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTM-ARM64-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/apk/debug/*.apk
+          retention-days: 7
