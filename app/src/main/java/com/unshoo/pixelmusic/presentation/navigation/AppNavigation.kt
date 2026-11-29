@@ -67,6 +67,7 @@ import com.unshoo.pixelmusic.presentation.screens.ArtistAlbumsAllScreen
 import com.unshoo.pixelmusic.presentation.screens.ArtistSongsAllScreen
 import com.unshoo.pixelmusic.presentation.screens.SearchScreen
 import com.unshoo.pixelmusic.presentation.screens.StatsScreen
+import com.unshoo.pixelmusic.presentation.screens.RecapScreen
 import com.unshoo.pixelmusic.presentation.screens.SettingsScreen
 import com.unshoo.pixelmusic.presentation.screens.SettingsCategoryScreen
 import com.unshoo.pixelmusic.presentation.screens.EqualizerScreen
@@ -504,6 +505,20 @@ fun AppNavigation(
                 ScreenWrapper(navController = navController, playerViewModel = playerViewModel) {
                     StatsScreen(
                         navController = navController
+                    )
+                }
+            }
+            composable(
+                Screen.Recap.route,
+                enterTransition = { enterTransition() },
+                exitTransition = { exitTransition() },
+                popEnterTransition = { popEnterTransition() },
+                popExitTransition = { popExitTransition() },
+            ) {
+                ScreenWrapper(navController = navController, playerViewModel = playerViewModel) {
+                    RecapScreen(
+                        navController = navController,
+                        playerViewModel = playerViewModel
                     )
                 }
             }

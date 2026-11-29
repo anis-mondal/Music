@@ -1929,7 +1929,7 @@ class MusicService : MediaLibraryService() {
             }
             val activePlayer = mediaSession?.player ?: engine.masterPlayer
             if (activePlayer.shuffleModeEnabled && reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                applyCurrentFirstShuffleOrder()
+                activePlayer.shuffleModeEnabled = false
             }
         }
 
@@ -1986,10 +1986,6 @@ class MusicService : MediaLibraryService() {
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
             Timber.tag("MusicService")
                 .d("playerListener.onShuffleModeEnabledChanged: $shuffleModeEnabled")
-            clearLastShuffleTimelineCache()
-            if (shuffleModeEnabled) {
-                applyCurrentFirstShuffleOrder()
-            }
             requestWidgetFullUpdate(force = true)
             mediaSession?.let { refreshMediaSessionUi(it) }
             schedulePlaybackSnapshotPersist()
@@ -3980,7 +3976,7 @@ class MusicService : MediaLibraryService() {
     ) {
         val changed = isManualShuffleEnabled != enabled
         isManualShuffleEnabled = enabled
-        session.player.shuffleModeEnabled = enabled
+        session.player.shuffleModeEnabled = false
         
         if (persistentShuffleEnabled) {
             serviceScope.launch {
@@ -3999,38 +3995,6 @@ class MusicService : MediaLibraryService() {
         }
         refreshMediaSessionUi(session)
         requestWidgetFullUpdate(force = true)
-    }
-
-    private var isApplyingShuffleOrder = false
-    private var lastShuffleTimelineSize = -1
-    private var lastShuffleFirstItemId: String? = null
-    private var lastShuffleMediaItemIds: List<String>? = null
-
-    private fun clearLastShuffleTimelineCache() {
-        lastShuffleTimelineSize = -1
-        lastShuffleFirstItemId = null
-        lastShuffleMediaItemIds = null
-    }
-
-    private fun getMediaItemIds(player: Player): List<String> {
-        val count = player.mediaItemCount
-        return List(count) { idx -> player.getMediaItemAt(idx).mediaId }
-    }
-
-    private fun applyCurrentFirstShuffleOrder() {
-        if (isApplyingShuffleOrder) return
-        val player = mediaSession?.player ?: engine.masterPlayer
-        val count = player.mediaItemCount
-        if (count <= 1) return
-
-        isApplyingShuffleOrder = true
-        try {
-            (player as? androidx.media3.exoplayer.ExoPlayer)?.setShuffleOrder(
-                androidx.media3.exoplayer.source.ShuffleOrder.UnshuffledShuffleOrder(count)
-            )
-        } finally {
-            isApplyingShuffleOrder = false
-        }
     }
 
     private fun setCurrentSongFavoriteState(

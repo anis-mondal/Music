@@ -19,11 +19,23 @@ class QueueStateHolder @Inject constructor() {
     private var _originalQueueOrder: List<Song> = emptyList()
     val originalQueueOrder: List<Song> get() = _originalQueueOrder
 
+    private var _originalQueuePlaylistIds: List<String?>? = null
+
     /**
-     * Set original queue order (for updates during playback).
+     * The playlist each entry of [originalQueueOrder] was queued from, by position, with null for
+     * an entry that has none. Null when that is not known. Kept by position because the order can
+     * hold a song twice, once from a playlist and once added by hand, and only the place of each
+     * copy tells them apart.
      */
-    fun setOriginalQueueOrder(queue: List<Song>) {
+    val originalQueuePlaylistIds: List<String?>? get() = _originalQueuePlaylistIds
+
+    /**
+     * Set original queue order (for updates during playback), with the playlist of each entry
+     * when known. [playlistIds] that do not line up with [queue] are dropped.
+     */
+    fun setOriginalQueueOrder(queue: List<Song>, playlistIds: List<String?>? = null) {
         _originalQueueOrder = queue.toList()
+        _originalQueuePlaylistIds = playlistIds?.takeIf { it.size == queue.size }?.toList()
     }
 
     /**
@@ -36,23 +48,25 @@ class QueueStateHolder @Inject constructor() {
      */
     fun clearOriginalQueue() {
         _originalQueueOrder = emptyList()
+        _originalQueuePlaylistIds = null
     }
 
     /**
      * Prepares a list for shuffled playback.
-     * 1. Saves original queue.
+     * 1. Saves original queue, with every entry queued from [playlistId].
      * 2. Picks a random start song.
      * 3. Creates a shuffled list starting with that song.
      * Runs the heavy shuffle computation on Default dispatcher to avoid UI stalls.
      */
     suspend fun prepareShuffledQueueSuspending(
         songs: List<Song>,
-        startAtZero: Boolean = true
+        startAtZero: Boolean = false,
+        playlistId: String? = null
     ): Pair<List<Song>, Song>? {
         if (songs.isEmpty()) return null
 
         val startSong = songs.random()
-        setOriginalQueueOrder(songs)
+        setOriginalQueueOrder(songs, List(songs.size) { playlistId })
 
         val startIndex = songs.indexOfFirst { it.id == startSong.id }.coerceAtLeast(0)
         val shuffledQueue = withContext(Dispatchers.Default) {
