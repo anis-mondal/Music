@@ -5,10 +5,10 @@ on:
   schedule:
     - cron: '30 21 * * *'
 
-  # ২. ম্যানুয়ালি রান করার জন্য (ডেভেলপারের নতুন পরিবর্তন থাকলেই শুধু বিল্ড হবে)
-  workflow_dispatch:
+  # ২. ম্যানুয়ালি রান করার জন্য (নতুন পরিবর্তন থাকলেই শুধু বিল্ড হবে)
+  workflow_dispatch: {}
 
-  # ৩. আপনি নিজে মূল অ্যাপের কোডে কোনো পরিবর্তন করলে রান হবে (YAML বদলালে নয়)
+  # ৩. আপনি নিজে মূল অ্যাপের কোড বদলালে রান হবে (YAML বা স্ট্যাটাস ফাইল বদলালে নয়)
   push:
     branches: [ main ]
     paths-ignore:
@@ -21,6 +21,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-ytm-release
+  cancel-in-progress: false
+
 jobs:
   build-release:
     runs-on: ubuntu-latest
@@ -31,7 +35,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ── ধাপ ১: ক্লোন না করেই আপডেট চেক, ট্রান্সফার URL হ্যান্ডেল ও পরিবর্তন থাকলেই শুধু সিঙ্ক করা ──
+      # ── ধাপ ১: ক্লোন ছাড়াই আপডেট চেক, ট্রান্সফার URL হ্যান্ডেল ও পরিবর্তন থাকলেই শুধু সিঙ্ক করা ──
       - name: Check Upstream Without Cloning & Sync if Changed
         id: sync
         run: |
@@ -63,14 +67,12 @@ jobs:
 
           # ১. GitHub API দিয়ে রিপোজিটরির অবস্থা ও ট্রান্সফার হওয়া নতুন URL চেক করা
           REPO_SLUG=$(echo "$UPSTREAM_URL" | sed -E 's|https?://github\.com/||; s|\.git$||')
-          API_RAW=$(curl -sL -w "\n%{http_code}" "https://api.github.com/repos/${REPO_SLUG}")
-          HTTP_CODE=$(echo "$API_RAW" | tail -n1)
-          API_BODY=$(echo "$API_RAW" | sed '$d')
+          HTTP_CODE=$(curl -sL -o /tmp/api_body.json -w "%{http_code}" "https://api.github.com/repos/${REPO_SLUG}")
 
           echo "Upstream Check: $REPO_SLUG (HTTP $HTTP_CODE)"
 
           if [ "$HTTP_CODE" = "200" ]; then
-            RESOLVED_URL=$(python3 -c 'import sys, json; print(json.load(sys.stdin).get("clone_url", ""))' <<< "$API_BODY" 2>/dev/null || echo "")
+            RESOLVED_URL=$(python3 -c 'import json; print(json.load(open("/tmp/api_body.json")).get("clone_url", ""))' 2>/dev/null || echo "")
             if [ -n "$RESOLVED_URL" ] && [ "$RESOLVED_URL" != "$UPSTREAM_URL" ]; then
               echo "রিপোজিটরি নতুন ঠিকানায় ট্রান্সফার হয়েছে: $RESOLVED_URL"
               UPSTREAM_URL="$RESOLVED_URL"
