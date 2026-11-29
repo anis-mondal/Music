@@ -15,21 +15,21 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class MusicResponsiveHeaderRenderer(
-    val thumbnail: ThumbnailRenderer? = null,
-    val buttons: List<Button> = emptyList(),
-    val title: Runs = Runs(emptyList()),
-    val subtitle: Runs = Runs(emptyList()),
-    val secondSubtitle: Runs? = null,
-    val straplineTextOne: Runs? = null
+    val thumbnail: ThumbnailRenderer?,
+    val buttons: List<Button>,
+    val title: Runs,
+    val subtitle: Runs,
+    val secondSubtitle: Runs?,
+    val straplineTextOne: Runs?
 ) {
     @Serializable
     data class Button(
-        val musicPlayButtonRenderer: MusicPlayButtonRenderer? = null,
-        val menuRenderer: Menu.MenuRenderer? = null
+        val musicPlayButtonRenderer: MusicPlayButtonRenderer?,
+        val menuRenderer: Menu.MenuRenderer?
     ) {
         @Serializable
         data class MusicPlayButtonRenderer(
-            val playNavigationEndpoint: NavigationEndpoint? = null,
+            val playNavigationEndpoint: NavigationEndpoint?,
         )
     }
 }

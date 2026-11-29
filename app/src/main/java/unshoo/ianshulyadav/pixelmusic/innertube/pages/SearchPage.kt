@@ -15,16 +15,11 @@ import unshoo.ianshulyadav.pixelmusic.innertube.models.Album
 import unshoo.ianshulyadav.pixelmusic.innertube.models.AlbumItem
 import unshoo.ianshulyadav.pixelmusic.innertube.models.Artist
 import unshoo.ianshulyadav.pixelmusic.innertube.models.ArtistItem
-import unshoo.ianshulyadav.pixelmusic.innertube.models.BrowseEndpoint.BrowseEndpointContextSupportedConfigs.BrowseEndpointContextMusicConfig.Companion.MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE
-import unshoo.ianshulyadav.pixelmusic.innertube.models.BrowseEndpoint.BrowseEndpointContextSupportedConfigs.BrowseEndpointContextMusicConfig.Companion.MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE
-import unshoo.ianshulyadav.pixelmusic.innertube.models.MusicMultiRowListItemRenderer
 import unshoo.ianshulyadav.pixelmusic.innertube.models.MusicResponsiveListItemRenderer
 import unshoo.ianshulyadav.pixelmusic.innertube.models.PlaylistItem
 import unshoo.ianshulyadav.pixelmusic.innertube.models.Run
 import unshoo.ianshulyadav.pixelmusic.innertube.models.SongItem
 import unshoo.ianshulyadav.pixelmusic.innertube.models.WatchEndpoint
-import unshoo.ianshulyadav.pixelmusic.innertube.models.WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_ATV
-import unshoo.ianshulyadav.pixelmusic.innertube.models.WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_PODCAST_EPISODE
 import unshoo.ianshulyadav.pixelmusic.innertube.models.YTItem
 import unshoo.ianshulyadav.pixelmusic.innertube.models.clean
 import unshoo.ianshulyadav.pixelmusic.innertube.models.oddElements
@@ -39,97 +34,23 @@ data class SearchResult(
 
 object SearchPage {
     fun toYTItem(
-        renderer: MusicMultiRowListItemRenderer,
-        defaultArtist: Artist? = null
-    ): SongItem? {
-        val title = renderer.title?.runs?.joinToString(separator = "") { it.text }?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?: return null
-        val endpoint = renderer.watchEndpoint()
-        val videoId = endpoint?.videoId?.takeIf { it.isNotBlank() } ?: return null
-        val subtitleRuns = renderer.subtitle?.runs.orEmpty()
-        val secondTitleRuns = renderer.secondTitle?.runs.orEmpty()
-        val artistCandidates = (secondTitleRuns + subtitleRuns)
-            .filter { run ->
-                run.navigationEndpoint?.browseEndpoint?.browseId?.let {
-                    it.startsWith("UC") || it.startsWith("MPSP")
-                } == true
-            }
-            .mapNotNull { run ->
-                run.text.trim().takeIf { it.isNotBlank() }?.let {
-                    Artist(name = it, id = run.navigationEndpoint?.browseEndpoint?.browseId)
-                }
-            }
-            .distinctBy { it.name.lowercase() }
-        val artists = when {
-            artistCandidates.isNotEmpty() -> artistCandidates
-            defaultArtist != null -> listOf(defaultArtist)
-            else -> {
-                val fallbackText = secondTitleRuns
-                    .joinToString(separator = "") { it.text }
-                    .trim()
-                    .takeIf { it.isNotBlank() }
-                fallbackText?.let { listOf(Artist(name = it, id = null)) } ?: emptyList()
-            }
-        }
-        val showRun = (secondTitleRuns + subtitleRuns).firstOrNull {
-            it.navigationEndpoint?.browseEndpoint?.browseId?.startsWith("MPSP") == true
-        }
-        val duration = (subtitleRuns + secondTitleRuns)
-            .asReversed()
-            .firstNotNullOfOrNull { run -> parseFlexibleDurationSeconds(run.text) }
-
-        return SongItem(
-            id = videoId,
-            title = title,
-            artists = artists,
-            album = showRun?.let {
-                Album(
-                    name = it.text,
-                    id = it.navigationEndpoint?.browseEndpoint?.browseId
-                )
-            },
-            duration = duration,
-            thumbnail = renderer.thumbnail?.getThumbnailUrl().orEmpty(),
-            endpoint = endpoint,
-            isEpisode = true,
-        )
-    }
-
-    fun toYTItem(
         renderer: MusicResponsiveListItemRenderer,
         defaultArtist: Artist? = null
     ): YTItem? {
         val title = renderer.titleText ?: return null
-        val thumbnail = renderer.thumbnail?.getThumbnailUrl()
+        val thumbnail = renderer.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl()
         val metadata = renderer.metadataGroups()
         return when {
             renderer.isSong -> {
                 val endpoint = renderer.watchEndpoint()
-                val browseEndpoint = renderer.navigationEndpoint?.browseEndpoint
-                val browsePageType = browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
-                val musicVideoType = endpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType
-                val isEpisode = musicVideoType == MUSIC_VIDEO_TYPE_PODCAST_EPISODE ||
-                    browsePageType == MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE ||
-                    browseEndpoint?.browseId?.startsWith("MPED") == true ||
-                    renderer.flexColumns.drop(1).any { col ->
-                        col.musicResponsiveListItemFlexColumnRenderer.text?.runs?.any { run ->
-                            val text = run.text.trim().lowercase()
-                            text == "episode" || text == "podcast"
-                        } == true
-                    }
-                val isVideo = !isEpisode && (
-                    renderer.flexColumns.drop(1).any { col ->
-                        col.musicResponsiveListItemFlexColumnRenderer.text?.runs?.any { run ->
-                            val text = run.text.trim().lowercase()
-                            text in setOf("video", "videos", "vídeo", "vídeos", "vidéo", "vidéos", "видео", "동영상", "视频", "動画")
-                        } == true
-                    } || (musicVideoType?.let {
-                        it.isNotBlank() &&
-                            it != MUSIC_VIDEO_TYPE_ATV &&
-                            it != MUSIC_VIDEO_TYPE_PODCAST_EPISODE
-                    } ?: false) || com.unshoo.pixelmusic.utils.ContentFilterUtils.isVideoTitle(title)
-                )
+                val isVideo = renderer.flexColumns.drop(1).any { col ->
+                    col.musicResponsiveListItemFlexColumnRenderer.text?.runs?.any { run ->
+                        val text = run.text.trim().lowercase()
+                        text in setOf("video", "videos", "vídeo", "vídeos", "vidéo", "vidéos", "видео", "동영상", "视频", "動画")
+                    } == true
+                } || (endpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType?.let {
+                    it != unshoo.ianshulyadav.pixelmusic.innertube.models.WatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.MUSIC_VIDEO_TYPE_ATV
+                } ?: false) || com.unshoo.pixelmusic.utils.ContentFilterUtils.isVideoTitle(title)
 
                 val extracted = PageHelper.extractArtists(renderer, title)
                 val artists = if (extracted.isNotEmpty()) {
@@ -146,12 +67,8 @@ object SearchPage {
                     featArtists.map { Artist(name = it, id = null) }
                 }
 
-                val videoId = renderer.playlistItemData?.videoId?.takeIf { it.isNotBlank() }
-                    ?: endpoint?.videoId?.takeIf { it.isNotBlank() }
-                    ?: return null
-
                 SongItem(
-                    id = videoId,
+                    id = renderer.playlistItemData?.videoId ?: endpoint?.videoId ?: return null,
                     title = title,
                     artists = artists,
                     album = PageHelper.extractAlbum(renderer)
@@ -161,23 +78,16 @@ object SearchPage {
                                 id = it.navigationEndpoint?.browseEndpoint?.browseId,
                             )
                         },
-                    duration = metadata.duration()
-                        ?: renderer.flexColumns.drop(1)
-                            .flatMap { it.musicResponsiveListItemFlexColumnRenderer.text?.runs.orEmpty() }
-                            .asReversed()
-                            .firstNotNullOfOrNull { run -> parseFlexibleDurationSeconds(run.text) },
-                    thumbnail = thumbnail.orEmpty(),
+                    duration = metadata.duration(),
+                    thumbnail = thumbnail ?: return null,
                     explicit = renderer.isExplicit,
                     endpoint = endpoint,
                     isVideo = isVideo,
-                    isEpisode = isEpisode,
                 )
             }
             renderer.isArtist -> {
-                val browseId = renderer.navigationEndpoint?.browseEndpoint?.browseId?.takeIf { it.isNotBlank() }
-                    ?: return null
                 ArtistItem(
-                    id = browseId,
+                    id = renderer.navigationEndpoint?.browseEndpoint?.browseId ?: return null,
                     title = title,
                     thumbnail = thumbnail,
                     playEndpoint = renderer.watchEndpoint(),
@@ -200,35 +110,30 @@ object SearchPage {
                 )
             }
             renderer.isAlbum -> {
-                val browseId = renderer.navigationEndpoint?.browseEndpoint?.browseId?.takeIf { it.isNotBlank() }
-                    ?: return null
                 AlbumItem(
-                    browseId = browseId,
+                    browseId = renderer.navigationEndpoint?.browseEndpoint?.browseId ?: return null,
                     playlistId =
                         renderer.watchEndpoint()
                             ?.playlistId
-                            ?.takeIf { it.isNotBlank() }
-                            ?: browseId,
+                            ?: return null,
                     title = title,
                     artists = PageHelper.extractArtists(renderer, title).takeIf { it.isNotEmpty() }
                         ?: defaultArtist?.let { listOf(it) },
                     year = metadata.year(),
-                    thumbnail = thumbnail.orEmpty(),
+                    thumbnail = thumbnail ?: return null,
                     explicit = renderer.isExplicit,
                 )
             }
             renderer.isPlaylist -> {
                 val playlistMetadata = renderer.metadataGroups(clean = false)
-                val browseEndpoint = renderer.navigationEndpoint?.browseEndpoint
-                val id = browseEndpoint?.browseId?.removePrefix("VL")?.takeIf { it.isNotBlank() }
-                    ?: renderer.watchEndpoint()?.playlistId?.removePrefix("VL")?.takeIf { it.isNotBlank() }
-                    ?: return null
-                val pageType = browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType
                 PlaylistItem(
-                    id = id,
+                    id =
+                        renderer.navigationEndpoint?.browseEndpoint?.browseId?.removePrefix("VL")
+                            ?: renderer.watchEndpoint()?.playlistId?.removePrefix("VL")
+                            ?: return null,
                     title = title,
                     author = playlistMetadata.playlistAuthor(),
-                    songCountText = PageHelper.extractPlaylistSongCountTextFromGroups(playlistMetadata),
+                    songCountText = playlistMetadata.lastText(),
                     thumbnail = thumbnail,
                     playEndpoint =
                         renderer.watchEndpoint(),
@@ -248,7 +153,6 @@ object SearchPage {
                             ?.menuNavigationItemRenderer
                             ?.navigationEndpoint
                             ?.watchPlaylistEndpoint,
-                    isPodcast = pageType == MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE || id.startsWith("MPSP"),
                 )
             }
             else -> null
@@ -332,13 +236,7 @@ private fun List<List<Run>>.playlistAuthor(): Artist? {
         }
 }
 
-internal fun parseFlexibleDurationSeconds(rawText: String): Int? {
-    rawText.parseTime()?.let { return it }
-    val clean = rawText.trim().lowercase()
-    if (clean.isEmpty()) return null
-    val hrMatch = Regex("""(\d+)\s*(?:hr|hrs|hour|hours|h)\b""").find(clean)?.groupValues?.get(1)?.toIntOrNull()
-    val minMatch = Regex("""(\d+)\s*(?:min|mins|minute|minutes|m)\b""").find(clean)?.groupValues?.get(1)?.toIntOrNull()
-    val secMatch = Regex("""(\d+)\s*(?:sec|secs|second|seconds|s)\b""").find(clean)?.groupValues?.get(1)?.toIntOrNull()
-    if (hrMatch == null && minMatch == null && secMatch == null) return null
-    return ((hrMatch ?: 0) * 3600) + ((minMatch ?: 0) * 60) + (secMatch ?: 0)
-}
+private fun List<List<Run>>.lastText(): String? =
+    lastOrNull()
+        ?.joinToString(separator = "") { it.text }
+        ?.takeIf { it.isNotBlank() }

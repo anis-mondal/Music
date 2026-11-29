@@ -15,25 +15,21 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class MusicShelfRenderer(
-    val title: Runs? = null,
-    val contents: List<Content>? = null,
-    val continuations: List<Continuation>? = null,
-    val bottomEndpoint: NavigationEndpoint? = null,
-    val moreContentButton: Button? = null,
+    val title: Runs?,
+    val contents: List<Content>?,
+    val continuations: List<Continuation>?,
+    val bottomEndpoint: NavigationEndpoint?,
+    val moreContentButton: Button?,
 ) {
     @Serializable
     data class Content(
-        val musicResponsiveListItemRenderer: MusicResponsiveListItemRenderer? = null,
-        val musicMultiRowListItemRenderer: MusicMultiRowListItemRenderer? = null,
-        val continuationItemRenderer: ContinuationItemRenderer? = null,
+        val musicResponsiveListItemRenderer: MusicResponsiveListItemRenderer?,
+        val continuationItemRenderer: ContinuationItemRenderer?,
     )
 }
 
 fun List<MusicShelfRenderer.Content>.getItems(): List<MusicResponsiveListItemRenderer> =
     mapNotNull { it.musicResponsiveListItemRenderer }
-
-fun List<MusicShelfRenderer.Content>.getMultiRowItems(): List<MusicMultiRowListItemRenderer> =
-    mapNotNull { it.musicMultiRowListItemRenderer }
 
 fun List<MusicShelfRenderer.Content>.getContinuation(): String? =
     firstOrNull { it.continuationItemRenderer != null }

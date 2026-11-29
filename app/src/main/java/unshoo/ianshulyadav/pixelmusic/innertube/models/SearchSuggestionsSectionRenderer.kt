@@ -15,17 +15,17 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class SearchSuggestionsSectionRenderer(
-    val contents: List<Content> = emptyList(),
+    val contents: List<Content>,
 ) {
     @Serializable
     data class Content(
-        val searchSuggestionRenderer: SearchSuggestionRenderer? = null,
-        val musicResponsiveListItemRenderer: MusicResponsiveListItemRenderer? = null,
+        val searchSuggestionRenderer: SearchSuggestionRenderer?,
+        val musicResponsiveListItemRenderer: MusicResponsiveListItemRenderer?,
     ) {
         @Serializable
         data class SearchSuggestionRenderer(
-            val suggestion: Runs = Runs(emptyList()),
-            val navigationEndpoint: NavigationEndpoint = NavigationEndpoint(),
+            val suggestion: Runs,
+            val navigationEndpoint: NavigationEndpoint,
         )
     }
 }

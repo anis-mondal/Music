@@ -82,37 +82,6 @@ const val MAX_NAV_BAR_CORNER_RADIUS = 60
 internal fun sanitizeNavBarCornerRadius(radius: Int): Int =
         radius.coerceIn(MIN_NAV_BAR_CORNER_RADIUS, MAX_NAV_BAR_CORNER_RADIUS)
 
-const val MIN_SEEKER_ANIMATION_DURATION_MS = 150
-const val MAX_SEEKER_ANIMATION_DURATION_MS = 1200
-const val DEFAULT_SEEKER_ANIMATION_DURATION_MS = 400
-
-internal fun sanitizeSeekerAnimationDurationMs(durationMs: Int): Int =
-    durationMs.coerceIn(MIN_SEEKER_ANIMATION_DURATION_MS, MAX_SEEKER_ANIMATION_DURATION_MS)
-
-enum class LongPressSeekMode {
-    SPEED_BASED,
-    TIME_BASED,
-}
-
-const val MIN_LONG_PRESS_SEEK_SPEED = 1.5f
-const val MAX_LONG_PRESS_SEEK_SPEED = 4.0f
-const val DEFAULT_LONG_PRESS_SEEK_SPEED = 2.0f
-
-const val MIN_LONG_PRESS_SEEK_TIME_RATE_SECONDS = 5
-const val MAX_LONG_PRESS_SEEK_TIME_RATE_SECONDS = 30
-const val DEFAULT_LONG_PRESS_SEEK_TIME_RATE_SECONDS = 10
-
-internal fun sanitizeLongPressSeekSpeed(speed: Float): Float {
-    if (speed.isNaN()) return DEFAULT_LONG_PRESS_SEEK_SPEED
-    return speed.coerceIn(MIN_LONG_PRESS_SEEK_SPEED, MAX_LONG_PRESS_SEEK_SPEED)
-}
-
-internal fun sanitizeLongPressSeekMode(raw: String?): LongPressSeekMode =
-    LongPressSeekMode.entries.firstOrNull { it.name == raw } ?: LongPressSeekMode.SPEED_BASED
-
-internal fun sanitizeLongPressSeekTimeRateSeconds(seconds: Int): Int =
-    seconds.coerceIn(MIN_LONG_PRESS_SEEK_TIME_RATE_SECONDS, MAX_LONG_PRESS_SEEK_TIME_RATE_SECONDS)
-
 /**
  * Album art quality settings for developer options.
  * Controls maximum resolution for album artwork in player view.
@@ -307,9 +276,6 @@ constructor(
         val FOLDERS_SOURCE = stringPreferencesKey("folders_source")
         val FOLDER_BACK_GESTURE_NAVIGATION = booleanPreferencesKey("folder_back_gesture_navigation")
         val USE_SMOOTH_CORNERS = booleanPreferencesKey("use_smooth_corners")
-        val SHOW_SCROLLBAR = booleanPreferencesKey("show_scrollbar")
-        val SEEKER_ANIMATION_ENABLED = booleanPreferencesKey("seeker_animation_enabled")
-        val SEEKER_ANIMATION_DURATION_MS = intPreferencesKey("seeker_animation_duration_ms")
         val HIGH_REFRESH_RATE_ENABLED = booleanPreferencesKey("high_refresh_rate_enabled")
         val KEEP_PLAYING_IN_BACKGROUND = booleanPreferencesKey("keep_playing_in_background")
         val IS_CROSSFADE_ENABLED = booleanPreferencesKey("is_crossfade_enabled")
@@ -346,10 +312,8 @@ constructor(
         val ARTIST_WORD_DELIMITERS = stringPreferencesKey("artist_word_delimiters")
         val EXTRACT_ARTISTS_FROM_TITLE = booleanPreferencesKey("extract_artists_from_title")
         val GROUP_BY_ALBUM_ARTIST = booleanPreferencesKey("group_by_album_artist")
-        val GROUP_ALBUMS_BY_NAME = booleanPreferencesKey("group_albums_by_name")
         val ARTIST_SETTINGS_RESCAN_REQUIRED =
                 booleanPreferencesKey("artist_settings_rescan_required")
-        val ARTIST_IMAGE_CACHE_VERSION = intPreferencesKey("artist_image_cache_version")
 
         // Equalizer Settings
         val EQUALIZER_ENABLED = booleanPreferencesKey("equalizer_enabled")
@@ -395,10 +359,6 @@ constructor(
         val EXO_CACHE_SIZE_BYTES = longPreferencesKey("exo_cache_size_bytes")
         val LAST_SUCCESSFUL_YOUTUBE_CLIENT_KEY = stringPreferencesKey("last_successful_youtube_client_key")
         val TAP_BACKGROUND_CLOSES_PLAYER = booleanPreferencesKey("tap_background_closes_player")
-        val LONG_PRESS_SEEK_ENABLED = booleanPreferencesKey("long_press_seek_enabled")
-        val LONG_PRESS_SEEK_SPEED = androidx.datastore.preferences.core.floatPreferencesKey("long_press_seek_speed")
-        val LONG_PRESS_SEEK_MODE = stringPreferencesKey("long_press_seek_mode")
-        val LONG_PRESS_SEEK_TIME_RATE_SECONDS = intPreferencesKey("long_press_seek_time_rate_seconds")
         val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
         val IMMERSIVE_LYRICS_ENABLED = booleanPreferencesKey("immersive_lyrics_enabled")
         val IMMERSIVE_LYRICS_TIMEOUT = longPreferencesKey("immersive_lyrics_timeout")
@@ -968,17 +928,6 @@ constructor(
         setArtistWordDelimiters(DEFAULT_ARTIST_WORD_DELIMITERS)
     }
 
-    val artistImageCacheVersionFlow: Flow<Int> =
-        dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.ARTIST_IMAGE_CACHE_VERSION] ?: 0
-        }.distinctUntilChanged()
-
-    suspend fun setArtistImageCacheVersion(version: Int) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.ARTIST_IMAGE_CACHE_VERSION] = version
-        }
-    }
-
     val extractArtistsFromTitleFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
             preferences[PreferencesKeys.EXTRACT_ARTISTS_FROM_TITLE] ?: true // Enabled by default
@@ -1001,21 +950,6 @@ constructor(
             preferences[PreferencesKeys.GROUP_BY_ALBUM_ARTIST] = enabled
             // Mark rescan as required when this setting changes
             preferences[PreferencesKeys.ARTIST_SETTINGS_RESCAN_REQUIRED] = true
-        }
-    }
-
-    val groupAlbumsByNameFlow: Flow<Boolean> =
-            dataStore.data.map { preferences ->
-                preferences[PreferencesKeys.GROUP_ALBUMS_BY_NAME] ?: false
-            }
-
-    suspend fun setGroupAlbumsByName(enabled: Boolean, markRescanRequired: Boolean = true) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.GROUP_ALBUMS_BY_NAME] = enabled
-            if (markRescanRequired) {
-                // Mark rescan as required when changed without triggering an immediate sync
-                preferences[PreferencesKeys.ARTIST_SETTINGS_RESCAN_REQUIRED] = true
-            }
         }
     }
 
@@ -2308,45 +2242,6 @@ constructor(
         }
     }
 
-    val showScrollbarFlow: Flow<Boolean> = dataStore.data
-        .map { preferences ->
-            preferences[PreferencesKeys.SHOW_SCROLLBAR] ?: true
-        }
-        .distinctUntilChanged()
-
-    suspend fun setShowScrollbar(enabled: Boolean) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.SHOW_SCROLLBAR] = enabled
-        }
-    }
-
-    val seekerAnimationEnabledFlow: Flow<Boolean> = dataStore.data
-        .map { preferences ->
-            preferences[PreferencesKeys.SEEKER_ANIMATION_ENABLED] ?: false
-        }
-        .distinctUntilChanged()
-
-    suspend fun setSeekerAnimationEnabled(enabled: Boolean) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.SEEKER_ANIMATION_ENABLED] = enabled
-        }
-    }
-
-    val seekerAnimationDurationMsFlow: Flow<Int> = dataStore.data
-        .map { preferences ->
-            sanitizeSeekerAnimationDurationMs(
-                preferences[PreferencesKeys.SEEKER_ANIMATION_DURATION_MS] ?: DEFAULT_SEEKER_ANIMATION_DURATION_MS
-            )
-        }
-        .distinctUntilChanged()
-
-    suspend fun setSeekerAnimationDurationMs(durationMs: Int) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.SEEKER_ANIMATION_DURATION_MS] =
-                sanitizeSeekerAnimationDurationMs(durationMs)
-        }
-    }
-
     val defaultHighRefreshRate: Boolean
         get() = !com.unshoo.pixelmusic.utils.DevicePerformanceUtils.isLowEndDevice(context)
 
@@ -2444,66 +2339,6 @@ constructor(
     suspend fun setTapBackgroundClosesPlayer(enabled: Boolean) {
         dataStore.edit { preferences ->
             preferences[PreferencesKeys.TAP_BACKGROUND_CLOSES_PLAYER] = enabled
-        }
-    }
-
-    val longPressSeekEnabledFlow: Flow<Boolean> =
-        dataStore.data
-            .map { preferences ->
-                preferences[PreferencesKeys.LONG_PRESS_SEEK_ENABLED] ?: true
-            }
-            .distinctUntilChanged()
-
-    suspend fun setLongPressSeekEnabled(enabled: Boolean) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LONG_PRESS_SEEK_ENABLED] = enabled
-        }
-    }
-
-    val longPressSeekSpeedFlow: Flow<Float> =
-        dataStore.data
-            .map { preferences ->
-                sanitizeLongPressSeekSpeed(
-                    preferences[PreferencesKeys.LONG_PRESS_SEEK_SPEED]
-                        ?: DEFAULT_LONG_PRESS_SEEK_SPEED
-                )
-            }
-            .distinctUntilChanged()
-
-    suspend fun setLongPressSeekSpeed(speed: Float) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LONG_PRESS_SEEK_SPEED] =
-                sanitizeLongPressSeekSpeed(speed)
-        }
-    }
-
-    val longPressSeekModeFlow: Flow<LongPressSeekMode> =
-        dataStore.data
-            .map { preferences ->
-                sanitizeLongPressSeekMode(preferences[PreferencesKeys.LONG_PRESS_SEEK_MODE])
-            }
-            .distinctUntilChanged()
-
-    suspend fun setLongPressSeekMode(mode: LongPressSeekMode) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LONG_PRESS_SEEK_MODE] = mode.name
-        }
-    }
-
-    val longPressSeekTimeRateSecondsFlow: Flow<Int> =
-        dataStore.data
-            .map { preferences ->
-                sanitizeLongPressSeekTimeRateSeconds(
-                    preferences[PreferencesKeys.LONG_PRESS_SEEK_TIME_RATE_SECONDS]
-                        ?: DEFAULT_LONG_PRESS_SEEK_TIME_RATE_SECONDS
-                )
-            }
-            .distinctUntilChanged()
-
-    suspend fun setLongPressSeekTimeRateSeconds(seconds: Int) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LONG_PRESS_SEEK_TIME_RATE_SECONDS] =
-                sanitizeLongPressSeekTimeRateSeconds(seconds)
         }
     }
 

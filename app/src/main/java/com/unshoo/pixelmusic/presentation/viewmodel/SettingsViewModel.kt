@@ -121,12 +121,6 @@ data class SettingsUiState(
     val albumArtQuality: AlbumArtQuality = AlbumArtQuality.MEDIUM,
     val albumArtCacheLimitMb: Int = 200,
     val tapBackgroundClosesPlayer: Boolean = false,
-    val longPressSeekEnabled: Boolean = true,
-    val longPressSeekMode: com.unshoo.pixelmusic.data.preferences.LongPressSeekMode =
-        com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.SPEED_BASED,
-    val longPressSeekSpeed: Float = com.unshoo.pixelmusic.data.preferences.DEFAULT_LONG_PRESS_SEEK_SPEED,
-    val longPressSeekTimeRateSeconds: Int =
-        com.unshoo.pixelmusic.data.preferences.DEFAULT_LONG_PRESS_SEEK_TIME_RATE_SECONDS,
     val hapticsEnabled: Boolean = true,
     val immersiveLyricsEnabled: Boolean = false,
     val immersiveLyricsTimeout: Long = 4000L,
@@ -146,7 +140,6 @@ data class SettingsUiState(
     val collageEnabled: Boolean = true,
     val minSongDuration: Int = 10000,
     val minTracksPerAlbum: Int = 1,
-    val groupAlbumsByName: Boolean = false,
     val replayGainEnabled: Boolean = false,
     val replayGainUseAlbumGain: Boolean = false,
     val isSafeTokenLimitEnabled: Boolean = true,
@@ -892,30 +885,6 @@ class SettingsViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            userPreferencesRepository.longPressSeekEnabledFlow.collect { enabled ->
-                _uiState.update { it.copy(longPressSeekEnabled = enabled) }
-            }
-        }
-
-        viewModelScope.launch {
-            userPreferencesRepository.longPressSeekSpeedFlow.collect { speed ->
-                _uiState.update { it.copy(longPressSeekSpeed = speed) }
-            }
-        }
-
-        viewModelScope.launch {
-            userPreferencesRepository.longPressSeekModeFlow.collect { mode ->
-                _uiState.update { it.copy(longPressSeekMode = mode) }
-            }
-        }
-
-        viewModelScope.launch {
-            userPreferencesRepository.longPressSeekTimeRateSecondsFlow.collect { seconds ->
-                _uiState.update { it.copy(longPressSeekTimeRateSeconds = seconds) }
-            }
-        }
-
-        viewModelScope.launch {
             userPreferencesRepository.minSongDurationFlow.collect { duration ->
                 _uiState.update { it.copy(minSongDuration = duration) }
             }
@@ -924,12 +893,6 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             userPreferencesRepository.minTracksPerAlbumFlow.collect { minTracks ->
                 _uiState.update { it.copy(minTracksPerAlbum = minTracks) }
-            }
-        }
-
-        viewModelScope.launch {
-            userPreferencesRepository.groupAlbumsByNameFlow.collect { enabled ->
-                _uiState.update { it.copy(groupAlbumsByName = enabled) }
             }
         }
 
@@ -1814,18 +1777,6 @@ fun setBeta05CleanInstallDisclaimerDismissed(dismissed: Boolean) {
         }
     }
 
-    fun setGroupAlbumsByName(enabled: Boolean) {
-        viewModelScope.launch {
-            if (enabled == _uiState.value.groupAlbumsByName) return@launch
-            userPreferencesRepository.setGroupAlbumsByName(
-                enabled = enabled,
-                markRescanRequired = false
-            )
-            // Trigger a full library rescan so album grouping updates immediately.
-            syncManager.fullSync()
-        }
-    }
-
     fun setStreamingAudioQualityWifi(quality: StreamingAudioQuality) {
         viewModelScope.launch {
             userPreferencesRepository.setStreamingAudioQualityWifi(quality)
@@ -2055,19 +2006,6 @@ fun setBeta05CleanInstallDisclaimerDismissed(dismissed: Boolean) {
     val useSmoothCorners: StateFlow<Boolean> = userPreferencesRepository.useSmoothCornersFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
-    val showScrollbar: StateFlow<Boolean> = userPreferencesRepository.showScrollbarFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
-
-    val seekerAnimationEnabled: StateFlow<Boolean> = userPreferencesRepository.seekerAnimationEnabledFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
-
-    val seekerAnimationDurationMs: StateFlow<Int> = userPreferencesRepository.seekerAnimationDurationMsFlow
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
-            com.unshoo.pixelmusic.data.preferences.DEFAULT_SEEKER_ANIMATION_DURATION_MS
-        )
-
     val highRefreshRate: StateFlow<Boolean> = userPreferencesRepository.highRefreshRateFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), userPreferencesRepository.defaultHighRefreshRate)
 
@@ -2093,24 +2031,6 @@ fun setBeta05CleanInstallDisclaimerDismissed(dismissed: Boolean) {
         }
     }
 
-    fun setShowScrollbar(enabled: Boolean) {
-        viewModelScope.launch {
-            userPreferencesRepository.setShowScrollbar(enabled)
-        }
-    }
-
-    fun setSeekerAnimationEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            userPreferencesRepository.setSeekerAnimationEnabled(enabled)
-        }
-    }
-
-    fun setSeekerAnimationDurationMs(durationMs: Int) {
-        viewModelScope.launch {
-            userPreferencesRepository.setSeekerAnimationDurationMs(durationMs)
-        }
-    }
-
     fun setHighRefreshRate(enabled: Boolean) {
         viewModelScope.launch {
             userPreferencesRepository.setHighRefreshRate(enabled)
@@ -2120,30 +2040,6 @@ fun setBeta05CleanInstallDisclaimerDismissed(dismissed: Boolean) {
     fun setTapBackgroundClosesPlayer(enabled: Boolean) {
         viewModelScope.launch {
             userPreferencesRepository.setTapBackgroundClosesPlayer(enabled)
-        }
-    }
-
-    fun setLongPressSeekEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            userPreferencesRepository.setLongPressSeekEnabled(enabled)
-        }
-    }
-
-    fun setLongPressSeekSpeed(speed: Float) {
-        viewModelScope.launch {
-            userPreferencesRepository.setLongPressSeekSpeed(speed)
-        }
-    }
-
-    fun setLongPressSeekMode(mode: com.unshoo.pixelmusic.data.preferences.LongPressSeekMode) {
-        viewModelScope.launch {
-            userPreferencesRepository.setLongPressSeekMode(mode)
-        }
-    }
-
-    fun setLongPressSeekTimeRateSeconds(seconds: Int) {
-        viewModelScope.launch {
-            userPreferencesRepository.setLongPressSeekTimeRateSeconds(seconds)
         }
     }
 

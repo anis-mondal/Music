@@ -9,6 +9,5 @@ enum class SearchFilterType {
     ALBUMS,
     ARTISTS,
     PLAYLISTS,
-    VIDEOS,
-    PODCASTS
+    VIDEOS
 }

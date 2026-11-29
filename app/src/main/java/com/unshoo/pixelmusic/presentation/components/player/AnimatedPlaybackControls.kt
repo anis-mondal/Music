@@ -92,10 +92,6 @@ fun AnimatedPlaybackControls(
     var playPauseVisualState by remember { mutableStateOf(isPlaying) }
     var pendingPlayPauseState by remember { mutableStateOf<Boolean?>(null) }
     val hapticFeedback = LocalHapticFeedback.current
-    val longPressSeekConfig = LocalLongPressSeekConfig.current
-    val latestOnHoldBackwardStart by rememberUpdatedState(longPressSeekConfig.onHoldBackwardStart)
-    val latestOnHoldForwardStart by rememberUpdatedState(longPressSeekConfig.onHoldForwardStart)
-    val latestOnHoldEnd by rememberUpdatedState(longPressSeekConfig.onHoldEnd)
 
     LaunchedEffect(lastClicked) {
         if (lastClicked != null) {
@@ -167,20 +163,14 @@ fun AnimatedPlaybackControls(
                         scaleX = prevPressScale
                         scaleY = prevPressScale
                     }
-                    .transportHoldToSeek(
+                    .clickable(
                         interactionSource = prevInteractionSource,
-                        indication = LocalIndication.current,
-                        longPressEnabled = longPressSeekConfig.enabled,
-                        onHoldStart = { latestOnHoldBackwardStart() },
-                        onHoldEnd = { latestOnHoldEnd() },
-                        onTapHaptic = {
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        onTap = {
-                            lastClicked = PlaybackButtonType.PREVIOUS
-                            latestOnPrevious()
-                        }
-                    ),
+                        indication = LocalIndication.current
+                    ) {
+                        lastClicked = PlaybackButtonType.PREVIOUS
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnPrevious()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -282,20 +272,14 @@ fun AnimatedPlaybackControls(
                         scaleX = nextPressScale
                         scaleY = nextPressScale
                     }
-                    .transportHoldToSeek(
+                    .clickable(
                         interactionSource = nextInteractionSource,
-                        indication = LocalIndication.current,
-                        longPressEnabled = longPressSeekConfig.enabled,
-                        onHoldStart = { latestOnHoldForwardStart() },
-                        onHoldEnd = { latestOnHoldEnd() },
-                        onTapHaptic = {
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        onTap = {
-                            lastClicked = PlaybackButtonType.NEXT
-                            latestOnNext()
-                        }
-                    ),
+                        indication = LocalIndication.current
+                    ) {
+                        lastClicked = PlaybackButtonType.NEXT
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnNext()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(

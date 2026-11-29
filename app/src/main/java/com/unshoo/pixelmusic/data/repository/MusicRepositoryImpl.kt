@@ -133,26 +133,6 @@ class MusicRepositoryImpl @Inject constructor(
     @Volatile private var currentSongArtistPrefetchSongId: Long? = null
     @Volatile private var telegramDownloadSyncObserverStarted = false
     @Volatile private var hasCleanedStrayAlbums = false
-    @Volatile private var hasCleanedStaleArtistImages = false
-    private val staleArtistImageCleanupMutex = Mutex()
-
-    private suspend fun ensureStaleArtistImagesCleanedOnce() {
-        if (hasCleanedStaleArtistImages) return
-        staleArtistImageCleanupMutex.withLock {
-            if (hasCleanedStaleArtistImages) return@withLock
-            try {
-                val targetVersion = 2
-                if (userPreferencesRepository.artistImageCacheVersionFlow.first() < targetVersion) {
-                    musicDao.clearStaleExternalArtistImages()
-                    artistImageRepository.clearCache()
-                    userPreferencesRepository.setArtistImageCacheVersion(targetVersion)
-                }
-                hasCleanedStaleArtistImages = true
-            } catch (e: Exception) {
-                Timber.w(e, "Failed to cleanup stale artist images")
-            }
-        }
-    }
 
     private fun cleanupStrayExploredAlbumsOnce() {
         if (hasCleanedStrayAlbums) return
@@ -314,7 +294,6 @@ class MusicRepositoryImpl @Inject constructor(
         }.distinctUntilChanged()
         .flatMapLatest { (allowedDirs, blockedDirs, subscribedIds) ->
             flow {
-                ensureStaleArtistImagesCleanedOnce()
                 val (allowedParentDirs, applyDirectoryFilter) =
                     computeAllowedDirs(allowedDirs, blockedDirs)
                 val safeSubscribedIds = subscribedIds.filter { it.isNotBlank() }.ifEmpty { listOf("__none__") }
@@ -618,7 +597,6 @@ class MusicRepositoryImpl @Inject constructor(
         ) { allowedDirs, blockedDirs ->
             allowedDirs to blockedDirs
         }.flatMapLatest { (allowedDirs, blockedDirs) ->
-            ensureStaleArtistImagesCleanedOnce()
             val (allowedParentDirs, applyFilter) = computeAllowedDirs(allowedDirs, blockedDirs)
             musicDao.getArtistsWithSongCountsFiltered(
                 allowedParentDirs = allowedParentDirs,
@@ -810,11 +788,17 @@ class MusicRepositoryImpl @Inject constructor(
         val downloadedFlow = flow {
             try {
                 val downloaded = com.unshoo.pixelmusic.data.database.youtube.AppDatabase.getInstance(context).songRepository().getDownloadedSongs()
-                val mapped = downloaded.mapNotNull { ySong ->
+                val matching = downloaded.filter { ySong ->
                     val path = ySong.audioFilePath
                     val existsOnDisk = path?.startsWith("content://") == true ||
                         (path != null && java.io.File(path).let { it.isFile && it.length() > 0L })
-                    if (!existsOnDisk) return@mapNotNull null
+                    if (!existsOnDisk) return@filter false
+                    if (titleOnly) {
+                        ySong.title.contains(query, ignoreCase = true)
+                    } else {
+                        ySong.title.contains(query, ignoreCase = true) || ySong.artist.contains(query, ignoreCase = true)
+                    }
+                }.map { ySong ->
                     val primaryArtistId = toUnifiedYoutubeArtistId(ySong.artist.takeIf { it.isNotBlank() } ?: "Unknown Artist")
                     val songAlbum = ySong.album?.takeIf { it.isNotBlank() } ?: "YouTube Music"
                     val unifiedSongId = toUnifiedYoutubeSongId(ySong.youtubeId)
@@ -852,7 +836,7 @@ class MusicRepositoryImpl @Inject constructor(
                         albumBrowseId = ySong.albumBrowseId
                     )
                 }
-                emit(mapped)
+                emit(matching)
             } catch (_: Exception) {
                 emit(emptyList())
             }
@@ -872,14 +856,6 @@ class MusicRepositoryImpl @Inject constructor(
             }
 
             downloaded.forEach { song ->
-                val matches = if (titleOnly) {
-                    song.title.contains(query, ignoreCase = true)
-                } else {
-                    song.title.contains(query, ignoreCase = true) ||
-                        song.artist.contains(query, ignoreCase = true) ||
-                        song.album.contains(query, ignoreCase = true)
-                }
-                if (!matches) return@forEach
                 val key = song.getDeduplicationKey()
                 val existingIndex = localKeyIndexMap[key]
                 if (existingIndex != null) {
@@ -892,108 +868,31 @@ class MusicRepositoryImpl @Inject constructor(
                 }
             }
 
-            if (result.isEmpty() && query.trim().length >= 2) {
-                val allSongs = (runCatching { getAllSongsOnce() }.getOrDefault(emptyList()) + downloaded)
-                fuzzyMatchSongs(query, allSongs, titleOnly = titleOnly)
-            } else {
-                result
-            }
+            result
         }.flowOn(Dispatchers.IO)
-    }
-
-    private fun fuzzyMatchSongs(
-        query: String,
-        candidates: List<Song>,
-        titleOnly: Boolean,
-    ): List<Song> {
-        val seenKeys = HashSet<String>()
-        return candidates
-            .asSequence()
-            .filter { seenKeys.add(it.getDeduplicationKey()) }
-            .mapNotNull { song ->
-                val score = if (titleOnly) {
-                    com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(query, song.title to 3)
-                } else {
-                    com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(
-                        query,
-                        song.title to 3,
-                        song.artist to 2,
-                        song.album to 1,
-                    )
-                }
-                if (score > 0) song to score else null
-            }
-            .sortedByDescending { it.second }
-            .take(SEARCH_RESULTS_LIMIT)
-            .map { it.first }
-            .toList()
     }
 
 
     override fun searchAlbums(query: String, minTracks: Int): Flow<List<Album>> {
         if (query.isBlank()) return flowOf(emptyList())
         return musicDao.searchAlbums(query, emptyList(), false, minTracks).map { entities ->
-            val strict = entities.map { it.toAlbum() }
-            if (strict.isNotEmpty() || query.trim().length < 2) {
-                strict
-            } else {
-                runCatching { getAllAlbumsOnce(minTracks = minTracks) }
-                    .getOrDefault(emptyList())
-                    .mapNotNull { album ->
-                        val score = com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(
-                            query,
-                            album.title to 3,
-                            album.artist to 2,
-                        )
-                        if (score > 0) album to score else null
-                    }
-                    .sortedByDescending { it.second }
-                    .take(SEARCH_RESULTS_LIMIT)
-                    .map { it.first }
-            }
+            entities.map { it.toAlbum() }
         }.flowOn(Dispatchers.IO)
     }
 
     override fun searchArtists(query: String): Flow<List<Artist>> {
         if (query.isBlank()) return flowOf(emptyList())
         return musicDao.searchArtists(query, emptyList(), false).map { entities ->
-            val strict = entities.map { it.toArtist() }
-            if (strict.isNotEmpty() || query.trim().length < 2) {
-                strict
-            } else {
-                runCatching { getAllArtistsOnce() }
-                    .getOrDefault(emptyList())
-                    .mapNotNull { artist ->
-                        val score = com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(
-                            query,
-                            artist.name to 3,
-                        )
-                        if (score > 0) artist to score else null
-                    }
-                    .sortedByDescending { it.second }
-                    .take(SEARCH_RESULTS_LIMIT)
-                    .map { it.first }
-            }
+            entities.map { it.toArtist() }
         }.flowOn(Dispatchers.IO)
     }
 
     override suspend fun searchPlaylists(query: String): List<Playlist> {
         if (query.isBlank()) return emptyList()
-        val all = playlistPreferencesRepository.userPlaylistsFlow.first()
-        val strict = all.filter { playlist ->
-            playlist.name.contains(query, ignoreCase = true)
-        }
-        if (strict.isNotEmpty() || query.trim().length < 2) return strict
-        return all
-            .mapNotNull { playlist ->
-                val score = com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(
-                    query,
-                    playlist.name to 3,
-                )
-                if (score > 0) playlist to score else null
+        return playlistPreferencesRepository.userPlaylistsFlow.first()
+            .filter { playlist ->
+                playlist.name.contains(query, ignoreCase = true)
             }
-            .sortedByDescending { it.second }
-            .map { it.first }
     }
 
     override fun searchAll(query: String, filterType: SearchFilterType): Flow<List<SearchResultItem>> {
@@ -1021,28 +920,11 @@ class MusicRepositoryImpl @Inject constructor(
                         }
                     }
                 }
-                SearchFilterType.SONGS -> searchSongs(query, titleOnly = false).map { songs -> songs.map { SearchResultItem.SongItem(it) } }
+                SearchFilterType.SONGS -> searchSongs(query, titleOnly = true).map { songs -> songs.map { SearchResultItem.SongItem(it) } }
                 SearchFilterType.ALBUMS -> searchAlbums(query, minTracks).map { albums -> albums.map { SearchResultItem.AlbumItem(it) } }
                 SearchFilterType.ARTISTS -> searchArtists(query).map { artists -> artists.map { SearchResultItem.ArtistItem(it) } }
                 SearchFilterType.PLAYLISTS -> playlistsFlow.map { playlists -> playlists.map { SearchResultItem.PlaylistItem(it) } }
                 SearchFilterType.VIDEOS -> flowOf(emptyList())
-                SearchFilterType.PODCASTS -> combine(
-                    searchSongs(query, titleOnly = false),
-                    playlistsFlow
-                ) { songs, playlists ->
-                    mutableListOf<SearchResultItem>().apply {
-                        songs.filter { song ->
-                            song.genre?.contains("podcast", ignoreCase = true) == true ||
-                                song.path.contains("podcast", ignoreCase = true) ||
-                                song.album.contains("podcast", ignoreCase = true)
-                        }.forEach { add(SearchResultItem.SongItem(it)) }
-                        playlists.filter { playlist ->
-                            playlist.name.contains("podcast", ignoreCase = true) ||
-                                playlist.id.startsWith("MPSP") ||
-                                playlist.id.startsWith("SE")
-                        }.forEach { add(SearchResultItem.PlaylistItem(it)) }
-                    }
-                }
             }
         }.flowOn(Dispatchers.Default)
     }
@@ -1301,8 +1183,7 @@ class MusicRepositoryImpl @Inject constructor(
 
     private fun parseYoutubeArtistNames(rawArtist: String): List<String> {
         if (rawArtist.isBlank()) return listOf("Unknown Artist")
-        val parsed = rawArtist
-            .split(Regex("\\s*[,/&;+、•]\\s*|\\s+(?:feat\\.|ft\\.|vs|and)\\s+", RegexOption.IGNORE_CASE))
+        val parsed = rawArtist.split(Regex("\\s*[,/&;+、]\\s*"))
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()

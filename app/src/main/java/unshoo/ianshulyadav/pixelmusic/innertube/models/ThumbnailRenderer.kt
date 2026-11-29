@@ -18,28 +18,23 @@ import kotlinx.serialization.json.JsonNames
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ThumbnailRenderer(
-    val musicThumbnailRenderer: MusicThumbnailRenderer? = null,
-    val musicAnimatedThumbnailRenderer: MusicAnimatedThumbnailRenderer? = null,
-    val croppedSquareThumbnailRenderer: MusicThumbnailRenderer? = null,
+    @JsonNames("croppedSquareThumbnailRenderer")
+    val musicThumbnailRenderer: MusicThumbnailRenderer?,
+    val musicAnimatedThumbnailRenderer: MusicAnimatedThumbnailRenderer?,
+    val croppedSquareThumbnailRenderer: MusicThumbnailRenderer?,
 ) {
-    fun getThumbnailUrl(): String? =
-        musicThumbnailRenderer?.getThumbnailUrl()
-            ?: croppedSquareThumbnailRenderer?.getThumbnailUrl()
-            ?: musicAnimatedThumbnailRenderer?.backupRenderer?.getThumbnailUrl()
-            ?: musicAnimatedThumbnailRenderer?.animatedThumbnail?.thumbnails?.lastOrNull()?.normalizedUrl
-
     @Serializable
     data class MusicThumbnailRenderer(
-        val thumbnail: Thumbnails = Thumbnails(),
-        val thumbnailCrop: String? = null,
-        val thumbnailScale: String? = null,
+        val thumbnail: Thumbnails,
+        val thumbnailCrop: String?,
+        val thumbnailScale: String?,
     ) {
         fun getThumbnailUrl() = thumbnail.thumbnails.lastOrNull()?.normalizedUrl
     }
 
     @Serializable
     data class MusicAnimatedThumbnailRenderer(
-        val animatedThumbnail: Thumbnails = Thumbnails(),
-        val backupRenderer: MusicThumbnailRenderer = MusicThumbnailRenderer(),
+        val animatedThumbnail: Thumbnails,
+        val backupRenderer: MusicThumbnailRenderer,
     )
 }

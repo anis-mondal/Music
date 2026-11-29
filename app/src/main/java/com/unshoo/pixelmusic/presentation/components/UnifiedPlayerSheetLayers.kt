@@ -12,8 +12,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.MaterialTheme
-import com.unshoo.pixelmusic.ui.theme.LocalPixelMusicDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
@@ -47,14 +45,12 @@ import com.unshoo.pixelmusic.presentation.viewmodel.StablePlayerState
 internal fun BoxScope.UnifiedPlayerMiniAndFullLayers(
     currentSong: Song?,
     miniPlayerScheme: ColorScheme?,
-    isDarkForMini: Boolean,
     overallSheetTopCornerRadiusProvider: () -> Dp,
     infrequentPlayerState: StablePlayerState,
     isCastConnecting: Boolean,
     isPreparingPlayback: Boolean,
     playerContentExpansionFraction: Animatable<Float, AnimationVector1D>,
     albumColorScheme: ColorScheme,
-    isDarkForFull: Boolean,
     bottomSheetOpenFraction: Float,
     fullPlayerVisualState: FullPlayerVisualState,
     containerHeight: Dp,
@@ -81,58 +77,45 @@ internal fun BoxScope.UnifiedPlayerMiniAndFullLayers(
     currentSong?.let { currentSongNonNull ->
         miniPlayerScheme?.let { readyScheme ->
             CompositionLocalProvider(
-                LocalMaterialTheme provides readyScheme,
-                LocalPixelMusicDarkTheme provides isDarkForMini
+                LocalMaterialTheme provides readyScheme
             ) {
-                MaterialTheme(
-                    colorScheme = readyScheme,
-                    typography = MaterialTheme.typography,
-                    shapes = MaterialTheme.shapes
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(MiniPlayerHeight)
+                        .graphicsLayer {
+                            val exp = playerContentExpansionFraction.value
+                            val rawAlpha = (1f - exp * 3.5f).coerceIn(0f, 1f)
+                            alpha = rawAlpha * rawAlpha
+                            val s = lerp(1f, 0.85f, exp)
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .zIndex(if (miniOnTop) 1f else 0f)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .height(MiniPlayerHeight)
-                            .graphicsLayer {
-                                val exp = playerContentExpansionFraction.value
-                                val rawAlpha = (1f - exp * 3.5f).coerceIn(0f, 1f)
-                                alpha = rawAlpha * rawAlpha
-                                val s = lerp(1f, 0.85f, exp)
-                                scaleX = s
-                                scaleY = s
-                            }
-                            .zIndex(if (miniOnTop) 1f else 0f)
-                    ) {
-                        MiniPlayerContentInternal(
-                            song = currentSongNonNull,
-                            cornerRadiusAlb = 12.dp,
-                            isPlaying = infrequentPlayerState.isPlaying,
-                            isCastConnecting = isCastConnecting,
-                            isPreparingPlayback = isPreparingPlayback,
-                            isBuffering = infrequentPlayerState.isBuffering,
-                            currentPositionProvider = currentPositionProvider,
-                            onPlayPause = { playerViewModel.playPause() },
-                            onPrevious = { playerViewModel.previousSong() },
-                            onNext = { playerViewModel.nextSong() },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                    MiniPlayerContentInternal(
+                        song = currentSongNonNull,
+                        cornerRadiusAlb = 12.dp,
+                        isPlaying = infrequentPlayerState.isPlaying,
+                        isCastConnecting = isCastConnecting,
+                        isPreparingPlayback = isPreparingPlayback,
+                        isBuffering = infrequentPlayerState.isBuffering,
+                        currentPositionProvider = currentPositionProvider,
+                        onPlayPause = { playerViewModel.playPause() },
+                        onPrevious = { playerViewModel.previousSong() },
+                        onNext = { playerViewModel.nextSong() },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
 
         if (shouldRenderFullPlayer) {
             CompositionLocalProvider(
-                LocalMaterialTheme provides albumColorScheme,
-                LocalPixelMusicDarkTheme provides isDarkForFull
+                LocalMaterialTheme provides albumColorScheme
             ) {
-                MaterialTheme(
-                    colorScheme = albumColorScheme,
-                    typography = MaterialTheme.typography,
-                    shapes = MaterialTheme.shapes
-                ) {
-                    val fullPlayerScale by remember(bottomSheetOpenFraction) {
+                val fullPlayerScale by remember(bottomSheetOpenFraction) {
                     // Keep the depth effect, but avoid aggressive full-screen rescaling on every frame.
                     derivedStateOf { lerp(1f, 0.972f, bottomSheetOpenFraction) }
                 }
@@ -247,7 +230,6 @@ internal fun BoxScope.UnifiedPlayerMiniAndFullLayers(
                     )
                 }
             }
-            }
         }
     }
 }
@@ -259,7 +241,6 @@ internal fun UnifiedPlayerPrewarmLayer(
     currentSong: Song?,
     containerHeight: Dp,
     albumColorScheme: ColorScheme,
-    isDarkForFull: Boolean,
     currentQueueSourceName: String,
     infrequentPlayerState: StablePlayerState,
     carouselStyle: String,
@@ -279,78 +260,71 @@ internal fun UnifiedPlayerPrewarmLayer(
         val currentPlaybackQueue by playerViewModel.queueFlow
             .collectAsStateWithLifecycle()
         CompositionLocalProvider(
-            LocalMaterialTheme provides albumColorScheme,
-            LocalPixelMusicDarkTheme provides isDarkForFull
+            LocalMaterialTheme provides albumColorScheme
         ) {
-            MaterialTheme(
-                colorScheme = albumColorScheme,
-                typography = MaterialTheme.typography,
-                shapes = MaterialTheme.shapes
+            Box(
+                modifier = Modifier
+                    .height(containerHeight)
+                    .fillMaxWidth()
+                    .alpha(0f)
+                    .clipToBounds()
             ) {
-                Box(
-                    modifier = Modifier
-                        .height(containerHeight)
-                        .fillMaxWidth()
-                        .alpha(0f)
-                        .clipToBounds()
-                ) {
-                    // Memoize closures the same way the main layer does to avoid creating
-                    // new lambda instances on every recomposition.
-                    val latestInfrequentPlayerState = rememberUpdatedState(infrequentPlayerState)
-                    val latestIsFavorite = rememberUpdatedState(isFavorite)
-                    val isPlayingProvider = remember { { latestInfrequentPlayerState.value.isPlaying } }
-                    val playWhenReadyProvider = remember { { latestInfrequentPlayerState.value.playWhenReady } }
-                    val repeatModeProvider = remember { { latestInfrequentPlayerState.value.repeatMode } }
-                    val isShuffleEnabledProvider = remember { { latestInfrequentPlayerState.value.isShuffleEnabled } }
-                    val totalDurationProvider = remember { { latestInfrequentPlayerState.value.totalDuration } }
-                    val lyricsProvider = remember { { latestInfrequentPlayerState.value.lyrics } }
-                    val isFavoriteProvider = remember { { latestIsFavorite.value } }
-                    val onPlayPause = remember(playerViewModel) { playerViewModel::playPause }
-                    val onSeek = remember(playerViewModel) { playerViewModel::seekTo }
-                    val onNext = remember(playerViewModel) { playerViewModel::nextSong }
-                    val onPrevious = remember(playerViewModel) { playerViewModel::previousSong }
-                    val onShuffleToggle = remember(playerViewModel) { { playerViewModel.toggleShuffle() } }
-                    val onRepeatToggle = remember(playerViewModel) { playerViewModel::cycleRepeatMode }
-                    val onFavoriteToggle = remember(playerViewModel) { playerViewModel::toggleFavorite }
+                // Memoize closures the same way the main layer does to avoid creating
+                // new lambda instances on every recomposition.
+                val latestInfrequentPlayerState = rememberUpdatedState(infrequentPlayerState)
+                val latestIsFavorite = rememberUpdatedState(isFavorite)
+                val isPlayingProvider = remember { { latestInfrequentPlayerState.value.isPlaying } }
+                val playWhenReadyProvider = remember { { latestInfrequentPlayerState.value.playWhenReady } }
+                val repeatModeProvider = remember { { latestInfrequentPlayerState.value.repeatMode } }
+                val isShuffleEnabledProvider = remember { { latestInfrequentPlayerState.value.isShuffleEnabled } }
+                val totalDurationProvider = remember { { latestInfrequentPlayerState.value.totalDuration } }
+                val lyricsProvider = remember { { latestInfrequentPlayerState.value.lyrics } }
+                val isFavoriteProvider = remember { { latestIsFavorite.value } }
+                val onPlayPause = remember(playerViewModel) { playerViewModel::playPause }
+                val onSeek = remember(playerViewModel) { playerViewModel::seekTo }
+                val onNext = remember(playerViewModel) { playerViewModel::nextSong }
+                val onPrevious = remember(playerViewModel) { playerViewModel::previousSong }
+                val onShuffleToggle = remember(playerViewModel) { { playerViewModel.toggleShuffle() } }
+                val onRepeatToggle = remember(playerViewModel) { playerViewModel::cycleRepeatMode }
+                val onFavoriteToggle = remember(playerViewModel) { playerViewModel::toggleFavorite }
 
-                    FullPlayerContent(
-                        currentSong = currentSong,
-                        currentPlaybackQueue = currentPlaybackQueue,
-                        currentQueueSourceName = currentQueueSourceName,
-                        currentMediaItemIndex = infrequentPlayerState.currentMediaItemIndex,
-                        isShuffleEnabled = infrequentPlayerState.isShuffleEnabled,
-                        shuffleTransitionInProgress = infrequentPlayerState.isShuffleTransitionInProgress,
-                        repeatMode = infrequentPlayerState.repeatMode,
-                        allowRealtimeUpdates = false,
-                        expansionFractionProvider = { 1f },
-                        currentSheetState = PlayerSheetState.EXPANDED,
-                        carouselStyle = carouselStyle,
-                        loadingTweaks = fullPlayerLoadingTweaks,
-                        playerViewModel = playerViewModel,
-                        currentPositionProvider = currentPositionProvider,
-                        isPlayingProvider = isPlayingProvider,
-                        playWhenReadyProvider = playWhenReadyProvider,
-                        repeatModeProvider = repeatModeProvider,
-                        isShuffleEnabledProvider = isShuffleEnabledProvider,
-                        totalDurationProvider = totalDurationProvider,
-                        lyricsProvider = lyricsProvider,
-                        isCastConnecting = isCastConnecting,
-                        isFavoriteProvider = isFavoriteProvider,
-                        onShowQueueClicked = onShowQueueClicked,
-                        onQueueDragStart = onQueueDragStart,
-                        onQueueDrag = onQueueDrag,
-                        onQueueRelease = onQueueRelease,
-                        onPlayPause = onPlayPause,
-                        onSeek = onSeek,
-                        onNext = onNext,
-                        onPrevious = onPrevious,
-                        onCollapse = {},
-                        onShowCastClicked = {},
-                        onShuffleToggle = onShuffleToggle,
-                        onRepeatToggle = onRepeatToggle,
-                        onFavoriteToggle = onFavoriteToggle
-                    )
-                }
+                FullPlayerContent(
+                    currentSong = currentSong,
+                    currentPlaybackQueue = currentPlaybackQueue,
+                    currentQueueSourceName = currentQueueSourceName,
+                    currentMediaItemIndex = infrequentPlayerState.currentMediaItemIndex,
+                    isShuffleEnabled = infrequentPlayerState.isShuffleEnabled,
+                    shuffleTransitionInProgress = infrequentPlayerState.isShuffleTransitionInProgress,
+                    repeatMode = infrequentPlayerState.repeatMode,
+                    allowRealtimeUpdates = false,
+                    expansionFractionProvider = { 1f },
+                    currentSheetState = PlayerSheetState.EXPANDED,
+                    carouselStyle = carouselStyle,
+                    loadingTweaks = fullPlayerLoadingTweaks,
+                    playerViewModel = playerViewModel,
+                    currentPositionProvider = currentPositionProvider,
+                    isPlayingProvider = isPlayingProvider,
+                    playWhenReadyProvider = playWhenReadyProvider,
+                    repeatModeProvider = repeatModeProvider,
+                    isShuffleEnabledProvider = isShuffleEnabledProvider,
+                    totalDurationProvider = totalDurationProvider,
+                    lyricsProvider = lyricsProvider,
+                    isCastConnecting = isCastConnecting,
+                    isFavoriteProvider = isFavoriteProvider,
+                    onShowQueueClicked = onShowQueueClicked,
+                    onQueueDragStart = onQueueDragStart,
+                    onQueueDrag = onQueueDrag,
+                    onQueueRelease = onQueueRelease,
+                    onPlayPause = onPlayPause,
+                    onSeek = onSeek,
+                    onNext = onNext,
+                    onPrevious = onPrevious,
+                    onCollapse = {},
+                    onShowCastClicked = {},
+                    onShuffleToggle = onShuffleToggle,
+                    onRepeatToggle = onRepeatToggle,
+                    onFavoriteToggle = onFavoriteToggle
+                )
             }
         }
     }

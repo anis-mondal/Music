@@ -312,19 +312,8 @@ fun SearchScreen(
     }
 
     // Search debouncing is centralized in SearchStateHolder.
-    LaunchedEffect(searchQuery) {
+    LaunchedEffect(searchQuery, currentFilter, searchSource, isLocalModeSearch) {
         playerViewModel.performSearch(searchQuery)
-    }
-
-    var lastSearchSourceContext by remember { mutableStateOf(searchSource to isLocalModeSearch) }
-    LaunchedEffect(searchSource, isLocalModeSearch) {
-        val current = searchSource to isLocalModeSearch
-        if (current != lastSearchSourceContext) {
-            lastSearchSourceContext = current
-            if (searchQuery.isNotBlank()) {
-                playerViewModel.performSearch(searchQuery, immediate = true, force = true)
-            }
-        }
     }
 
     // Reset search results list scroll position to top whenever the filter changes
@@ -473,7 +462,7 @@ fun SearchScreen(
                                         selectedMoodGenre = null
                                         isBrowsingAllMoodsAndGenres = false
                                         playerViewModel.updateSearchQuery(query)
-                                        playerViewModel.performSearch(query, immediate = true)
+                                        playerViewModel.performSearch(query)
                                         playerViewModel.onSearchQuerySubmitted(query)
                                         keyboardController?.hide()
                                         focusManager.clearFocus(force = true)
@@ -525,7 +514,7 @@ fun SearchScreen(
                                     )
                                 }
 
-                                if (recentPicks.isNotEmpty()) {
+                                if (searchUiState.searchHistory.isNotEmpty() || recentPicks.isNotEmpty()) {
                                     item(key = "recent_searches_section", contentType = "recent_searches") {
                                         RecentSearchesSection(
                                             picks = recentPicks,
@@ -554,7 +543,7 @@ fun SearchScreen(
                                                 searchQuery = query
                                                 selectedMoodGenre = null
                                                 playerViewModel.updateSearchQuery(query)
-                                                playerViewModel.performSearch(query, immediate = true)
+                                                playerViewModel.performSearch(query)
                                                 playerViewModel.onSearchQuerySubmitted(query)
                                                 keyboardController?.hide()
                                                 focusManager.clearFocus(force = true)
@@ -614,7 +603,6 @@ fun SearchScreen(
                                     SearchFilterChip(SearchFilterType.ALBUMS, currentFilter, playerViewModel)
                                     SearchFilterChip(SearchFilterType.ARTISTS, currentFilter, playerViewModel)
                                     SearchFilterChip(SearchFilterType.PLAYLISTS, currentFilter, playerViewModel)
-                                    SearchFilterChip(SearchFilterType.PODCASTS, currentFilter, playerViewModel)
                                 }
                             }
                             if (isSearching) {
@@ -791,13 +779,9 @@ fun SearchScreen(
                                             color = MaterialTheme.colorScheme.onSurface
                                         ),
                                         cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
-                                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                                            imeAction = androidx.compose.ui.text.input.ImeAction.Search
-                                        ),
                                         keyboardActions = androidx.compose.foundation.text.KeyboardActions(
                                             onSearch = {
                                                 if (searchQuery.isNotBlank()) {
-                                                    playerViewModel.performSearch(searchQuery, immediate = true)
                                                     playerViewModel.onSearchQuerySubmitted(searchQuery)
                                                 }
                                                 focusManager.clearFocus(force = true)
@@ -908,9 +892,9 @@ fun SearchScreen(
                 currentSong?.let { favoriteSongIds.contains(it.id) }
             }
         }.value ?: false
-        val removeFromListTrigger = remember(currentSong, playerViewModel) {
+        val removeFromListTrigger = remember(currentSong) {
             {
-                playerViewModel.refreshSearch()
+                searchQuery = "$searchQuery "
             }
         }
 
@@ -1179,20 +1163,19 @@ fun SearchResultsList(
                 is SearchResultItem.SongItem -> if (currentFilter == SearchFilterType.VIDEOS) SearchFilterType.VIDEOS else SearchFilterType.SONGS
                 is SearchResultItem.AlbumItem -> SearchFilterType.ALBUMS
                 is SearchResultItem.ArtistItem -> SearchFilterType.ARTISTS
-                is SearchResultItem.PlaylistItem -> if (currentFilter == SearchFilterType.PODCASTS) SearchFilterType.PODCASTS else SearchFilterType.PLAYLISTS
+                is SearchResultItem.PlaylistItem -> SearchFilterType.PLAYLISTS
             }
         }
     }
     val sectionOrder = remember(currentFilter) {
-        when (currentFilter) {
-            SearchFilterType.VIDEOS -> listOf(SearchFilterType.VIDEOS)
-            SearchFilterType.PODCASTS -> listOf(SearchFilterType.SONGS, SearchFilterType.PODCASTS)
-            else -> listOf(
+        if (currentFilter == SearchFilterType.VIDEOS) {
+            listOf(SearchFilterType.VIDEOS)
+        } else {
+            listOf(
                 SearchFilterType.SONGS,
                 SearchFilterType.ALBUMS,
                 SearchFilterType.ARTISTS,
-                SearchFilterType.PLAYLISTS,
-                SearchFilterType.PODCASTS
+                SearchFilterType.PLAYLISTS
             )
         }
     }
@@ -1442,12 +1425,11 @@ fun SearchResultsList(
                     item(key = "header_${filterType.name}") {
                         SearchResultSectionHeader(
                             title = when (filterType) {
-                                SearchFilterType.SONGS -> if (currentFilter == SearchFilterType.PODCASTS) "Episodes" else "Songs"
+                                SearchFilterType.SONGS -> "Songs"
                                 SearchFilterType.VIDEOS -> "Videos"
                                 SearchFilterType.ALBUMS -> "Albums"
                                 SearchFilterType.ARTISTS -> "Artists"
                                 SearchFilterType.PLAYLISTS -> "Playlists"
-                                SearchFilterType.PODCASTS -> "Podcasts"
                                 else -> "Results"
                             }
                         )
@@ -1739,20 +1721,8 @@ fun SearchResultPlaylistItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val countLabel = when {
-                    playlist.displaySongCount != null && playlist.displaySongCount > 0 ->
-                        formatSongCount(playlist.displaySongCount)
-                    playlist.songIds.isNotEmpty() ->
-                        formatSongCount(playlist.songIds.size)
-                    playlist.id.startsWith("MPSP") ->
-                        "Podcast"
-                    playlist.source.equals("YOUTUBE", ignoreCase = true) ->
-                        "Playlist"
-                    else ->
-                        formatSongCount(playlist.displaySongCount ?: 0)
-                }
                 Text(
-                    text = countLabel,
+                    text = formatSongCount(playlist.songIds.size),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

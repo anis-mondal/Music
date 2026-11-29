@@ -296,15 +296,11 @@ object LosslessStreamResolver {
      * set of enabled addons changes. Used by the player to purge stream decisions made under the
      * previous policy so a toggle takes effect on the very next track instead of hours later.
      */
-    fun enabledFlow(context: Context): Flow<Boolean> {
-        val appCtx = context.applicationContext ?: context
-        return kotlinx.coroutines.flow.combine(
+    fun enabledFlow(context: Context): Flow<Boolean> =
+        kotlinx.coroutines.flow.combine(
             context.dataStore.data,
             AddonManager.installedAddons,
         ) { p, addons ->
-            cachedPrefs = p
-            cachedPrefsAppContext = appCtx
-            cachedPrefsAtMs = System.currentTimeMillis()
             when (p[LosslessStreamingEnabledKey]) {
                 true -> true
                 false -> false
@@ -313,7 +309,6 @@ object LosslessStreamResolver {
         }
             .distinctUntilChanged()
             .onEach { updateEnabledSnapshot(it) }
-    }
 
     /** Default for the master switch when the user never touched it: off by default. */
     fun defaultEnabled(): Boolean = false
@@ -460,38 +455,12 @@ object LosslessStreamResolver {
      * Returns `true` if a specific source was excluded and another attempt should run before
      * abandoning lossless/addons completely.
      */
-    fun markCurrentSourceFailedForTrack(
-        mediaId: String,
-        reason: String = "Playback stream error",
-        failingUri: String? = null,
-    ): Boolean {
+    fun markCurrentSourceFailedForTrack(mediaId: String, reason: String = "Playback stream error"): Boolean {
         val clean = mediaId.removePrefix("youtube_").removePrefix("monochrome_")
-        val isMonoFailure = failingUri?.contains("monochrome.st", ignoreCase = true) == true ||
-            reason.contains("monochrome", ignoreCase = true)
-        if (isMonoFailure && reason.contains("429")) {
-            markMonochromeDown(2 * 60 * 1000L)
-        }
         val active = resolvedByMediaId[mediaId] ?: resolvedByMediaId[clean]
         if (active == null) {
-            if (isMonoFailure) {
-                val set = failedSourceIdsByTrack.getOrPut(clean) { ConcurrentHashMap.newKeySet() }
-                set.add("builtin:MONOCHROME")
-                directStreamCache.remove(sourceCacheKey(AudioSourceType.MONOCHROME, mediaId))
-                directStreamCache.remove(sourceCacheKey(AudioSourceType.MONOCHROME, clean))
-                return set.size < 6 && !isFailedForTrack(mediaId)
-            }
-            val existingFailures = failedSourceIdsByTrack[clean]
-            if (!existingFailures.isNullOrEmpty() && failingUri != null) {
-                return existingFailures.size < 6 && !isFailedForTrack(mediaId)
-            }
             markFailedForTrack(mediaId)
             return false
-        }
-        if (failingUri != null && active.uri != failingUri &&
-            !(isMonoFailure && active.source == AudioSourceType.MONOCHROME)
-        ) {
-            // A newer fallback source was already resolved for this track; do not evict it.
-            return !isFailedForTrack(mediaId)
         }
         AddonHealthTracker.recordFailure(active.sourceId, reason)
         val set = failedSourceIdsByTrack.getOrPut(clean) { ConcurrentHashMap.newKeySet() }
@@ -524,7 +493,6 @@ object LosslessStreamResolver {
         failedMediaIds.remove(clean)
         failedSourceIdsByTrack.remove(mediaId)
         failedSourceIdsByTrack.remove(clean)
-        com.unshoo.pixelmusic.data.remote.youtube.StreamFallbackPlanner.invalidateTrack(clean)
     }
 
     fun isFailedForTrack(mediaId: String?): Boolean {
@@ -542,7 +510,6 @@ object LosslessStreamResolver {
 
     fun clearAll() {
         enabledSnapshot = null
-        cachedPrefs = null
         directStreamCache.clear()
         addonResultCache.clear()
         resolvedByMediaId.clear()
@@ -550,7 +517,6 @@ object LosslessStreamResolver {
         resolvedSourcesByMediaId.clear()
         failedMediaIds.clear()
         failedSourceIdsByTrack.clear()
-        com.unshoo.pixelmusic.data.remote.youtube.StreamFallbackPlanner.invalidateAll()
     }
 
     suspend fun setSongSourceOverride(
@@ -571,7 +537,6 @@ object LosslessStreamResolver {
             prefs[SongSourceOverrideKey] =
                 UnifiedSongSourceOverride.withOverride(prefs[SongSourceOverrideKey], mediaId, unifiedSourceId)
         }
-        cachedPrefs = null
         clearFailedForTrack(mediaId)
         clearResolved(mediaId)
     }
@@ -583,24 +548,7 @@ object LosslessStreamResolver {
 
     // ── Preference readers ────────────────────────────────────────────────────────────────────
 
-    @Volatile private var cachedPrefs: androidx.datastore.preferences.core.Preferences? = null
-    @Volatile private var cachedPrefsAppContext: Context? = null
-    @Volatile private var cachedPrefsAtMs: Long = 0L
-    private const val PREFS_SNAPSHOT_TTL_MS = 2_500L
-
-    private suspend fun prefs(context: Context): androidx.datastore.preferences.core.Preferences {
-        val appCtx = context.applicationContext ?: context
-        val cached = cachedPrefs
-        val now = System.currentTimeMillis()
-        if (cached != null && cachedPrefsAppContext === appCtx && now - cachedPrefsAtMs < PREFS_SNAPSHOT_TTL_MS) {
-            return cached
-        }
-        val fresh = context.dataStore.data.first()
-        cachedPrefs = fresh
-        cachedPrefsAppContext = appCtx
-        cachedPrefsAtMs = now
-        return fresh
-    }
+    private suspend fun prefs(context: Context) = context.dataStore.data.first()
 
     private fun parseTidalAudioQuality(stored: String?): TidalAudioQuality =
         runCatching { TidalAudioQuality.valueOf(stored ?: TidalAudioQuality.FLAC.name) }.getOrDefault(TidalAudioQuality.FLAC)
@@ -646,10 +594,6 @@ object LosslessStreamResolver {
         val qobuzTokensJson: String,
         val deezerQuality: DeezerAudioQuality,
         val appleQuality: AppleMusicQuality,
-        val tidalConfigured: Boolean = true,
-        val qobuzConfigured: Boolean = true,
-        val deezerConfigured: Boolean = true,
-        val appleConfigured: Boolean = true,
     )
 
     /**
@@ -672,22 +616,6 @@ object LosslessStreamResolver {
         val addons = AddonManager.ensureLoadedBlocking(context)
         val p = prefs(context)
         val losslessMasterEnabled = p[LosslessStreamingEnabledKey] ?: defaultEnabled()
-        val tidalInstances = parseMultiline(p[TidalInstancesKey])
-        val qobuzInstances = parseMultiline(p[QobuzInstancesKey])
-        val hasPoolOrBuildKey = !p[PoolApiKeyKey].isNullOrBlank() ||
-            com.unshoo.pixelmusic.BuildConfig.SOURCE_PROVIDER_KEY.isNotBlank() ||
-            PoolAccountManager.hasReadKey ||
-            PoolAccountManager.hasAccounts()
-        val tidalConfigured = hasPoolOrBuildKey ||
-            !p[TidalAccessTokenKey].isNullOrBlank() ||
-            !p[TidalRefreshTokenKey].isNullOrBlank() ||
-            tidalInstances.isNotEmpty() ||
-            TidalInstanceHealthManager.healthyUrls(context).isNotEmpty()
-        val qobuzTokensJson = p[QobuzTokensKey].orEmpty()
-        val qobuzConfigured = hasPoolOrBuildKey || qobuzTokensJson.isNotBlank() || qobuzInstances.isNotEmpty()
-        val deezerConfigured = hasPoolOrBuildKey || !p[DeezerArlKey].isNullOrBlank() || DeezerAudioProvider.hasAccounts()
-        val appleConfigured = (AppleMusicAudioProvider.mediaUserToken() != null || !p[AppleMusicMediaUserTokenKey].isNullOrBlank()) &&
-            AppleMusicAudioProvider.devToken() != null
         return SourceSettings(
             losslessMasterEnabled = losslessMasterEnabled,
             addonsMasterEnabled = p[AddonsEnabledKey] ?: true,
@@ -695,7 +623,7 @@ object LosslessStreamResolver {
             addonTimeoutMs = (p[AddonsTimeoutMsKey] ?: AddonManager.DEFAULT_PER_ADDON_TIMEOUT_MS).coerceIn(2_000L, 20_000L),
             installedAddons = addons,
             unifiedOrder = AddonManager.readUnifiedOrder(p, addons),
-            saavnEnabled = p[SaavnEnabledPrefKey] ?: false,
+            saavnEnabled = p[SaavnEnabledPrefKey] ?: true,
             monochromeEnabled = p[MonochromeEnabledKey] ?: losslessMasterEnabled,
             monochromeInstances = parseMultiline(p[MonochromeInstancesKey]),
             tidalEnabled = p[TidalEnabledKey] ?: true,
@@ -706,16 +634,12 @@ object LosslessStreamResolver {
             overrideRaw = p[SongSourceOverrideKey],
             tidalQuality = parseTidalAudioQuality(p[TidalAudioQualityKey]),
             tidalAccountFirst = p[TidalAccountFirstKey] ?: true,
-            tidalInstances = tidalInstances,
+            tidalInstances = parseMultiline(p[TidalInstancesKey]),
             qobuzQuality = parseQobuzAudioQuality(p[QobuzAudioQualityKey]),
-            qobuzInstances = qobuzInstances,
-            qobuzTokensJson = qobuzTokensJson,
+            qobuzInstances = parseMultiline(p[QobuzInstancesKey]),
+            qobuzTokensJson = p[QobuzTokensKey].orEmpty(),
             deezerQuality = parseDeezerAudioQuality(p[DeezerAudioQualityKey]),
             appleQuality = parseAppleMusicQuality(p[AppleMusicQualityKey]),
-            tidalConfigured = tidalConfigured,
-            qobuzConfigured = qobuzConfigured,
-            deezerConfigured = deezerConfigured,
-            appleConfigured = appleConfigured,
         )
     }
 
@@ -780,11 +704,11 @@ object LosslessStreamResolver {
         when (source) {
             AudioSourceType.ADDON -> s.addonsMasterEnabled && s.installedAddons.any { it.enabled }
             AudioSourceType.YOUTUBE -> true
-            AudioSourceType.MONOCHROME -> s.monochromeEnabled && isMonochromeUp()
-            AudioSourceType.TIDAL -> s.tidalEnabled && s.tidalConfigured
-            AudioSourceType.QOBUZ -> s.qobuzEnabled && s.qobuzConfigured
-            AudioSourceType.DEEZER -> s.deezerEnabled && s.deezerConfigured
-            AudioSourceType.APPLE -> s.appleEnabled && s.appleConfigured
+            AudioSourceType.MONOCHROME -> s.monochromeEnabled
+            AudioSourceType.TIDAL -> s.tidalEnabled
+            AudioSourceType.QOBUZ -> s.qobuzEnabled
+            AudioSourceType.DEEZER -> s.deezerEnabled
+            AudioSourceType.APPLE -> s.appleEnabled
             AudioSourceType.QOBUZ_BACKUP, AudioSourceType.AMAZON, AudioSourceType.JIOSAAVN -> false
         }
 
@@ -840,39 +764,24 @@ object LosslessStreamResolver {
         val cleanMediaId = mediaId.removePrefix("youtube_").removePrefix("monochrome_")
         val settings = readSettings(context)
         val unifiedOverride = UnifiedSongSourceOverride.get(settings.overrideRaw, mediaId)
-        val cachedMeta = LosslessFileCache.getCachedSourceMetadata(context, mediaId)
 
-        // 1. Instant offline cache check (when no conflicting explicit source override is active)
-        if (!forDownload && (unifiedOverride == null || unifiedOverride == cachedMeta?.sourceId)) {
+        // 1. Instant offline cache check (only when no explicit source override is active)
+        if (!forDownload && unifiedOverride == null) {
             val cachedLossless = LosslessFileCache.getCompleteFile(context, mediaId)
             if (cachedLossless != null) {
                 val fileUri = Uri.fromFile(cachedLossless).toString()
                 markUriFresh(fileUri)
-                val cachedSourceId = cachedMeta?.sourceId ?: UnifiedSourceId.forBuiltIn(AudioSourceType.MONOCHROME)
-                val cachedBuiltIn = UnifiedSourceId.builtInTypeOrNull(cachedSourceId)
-                    ?: AudioSourceType.MONOCHROME
-                val cachedDisplayName = cachedMeta?.let { meta ->
-                    if (UnifiedSourceId.isAddon(meta.sourceId)) {
-                        meta.label?.substringBefore(" · ")?.trim()?.takeIf { it.isNotBlank() }
-                    } else {
-                        UnifiedSourceId.builtInTitle(cachedBuiltIn)
-                    }
-                }
                 val result = Result(
                     mediaId = mediaId,
                     uri = fileUri,
                     mimeType = "audio/flac",
                     codecs = "flac",
-                    bitrate = cachedMeta?.bitrate ?: 1411200,
-                    sampleRate = cachedMeta?.sampleRate ?: 44100,
-                    bitDepth = cachedMeta?.bitDepth ?: 16,
+                    bitrate = 1411200,
+                    sampleRate = 44100,
+                    bitDepth = 16,
                     contentLength = cachedLossless.length(),
-                    label = cachedMeta?.label?.let { base ->
-                        if (base.contains("Cached", ignoreCase = true)) base else "$base (Cached)"
-                    } ?: "FLAC (Cached)",
-                    source = cachedBuiltIn,
-                    sourceId = cachedSourceId,
-                    providerDisplayName = cachedDisplayName,
+                    label = "FLAC (Cached)",
+                    source = AudioSourceType.MONOCHROME,
                 )
                 resolvedByMediaId[mediaId] = result
                 return result
@@ -1147,7 +1056,7 @@ object LosslessStreamResolver {
     }
 
     private fun readTidalTokenState(context: Context): Triple<String, Long, Pair<String, String>> {
-        val p = runBlocking { prefs(context) }
+        val p = runBlocking { context.dataStore.data.first() }
         return Triple(
             p[TidalAccessTokenKey].orEmpty(),
             p[TidalTokenExpiryKey] ?: 0L,

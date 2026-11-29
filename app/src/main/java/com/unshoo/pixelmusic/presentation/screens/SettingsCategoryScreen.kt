@@ -72,7 +72,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
@@ -88,7 +87,6 @@ import com.unshoo.pixelmusic.presentation.viewmodel.ProxyTestUiState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Person
@@ -104,13 +102,11 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Timer
-import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
@@ -623,13 +619,6 @@ fun SettingsCategoryScreen(
                                     trailingIcon = { Icon(Icons.Rounded.ChevronRight, stringResource(R.string.cd_open), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
                                     onClick = { navController.navigateSafely(Screen.ArtistSettings.route) }
                                 )
-                                SwitchSettingItem(
-                                    title = stringResource(R.string.presentation_batch_g_artist_group_albums_by_name),
-                                    subtitle = stringResource(R.string.presentation_batch_g_artist_group_albums_by_name_sub),
-                                    checked = uiState.groupAlbumsByName,
-                                    onCheckedChange = { settingsViewModel.setGroupAlbumsByName(it) },
-                                    leadingIcon = { Icon(Icons.Outlined.Album, null, tint = MaterialTheme.colorScheme.secondary) }
-                                )
                                 val customDownloadPath by settingsViewModel.customDownloadPath.collectAsStateWithLifecycle()
                                 val downloadDirLabel = remember(customDownloadPath) {
                                     customDownloadPath.takeIf { it.isNotBlank() }?.let { raw ->
@@ -836,12 +825,6 @@ fun SettingsCategoryScreen(
                         SettingsCategory.APPEARANCE -> {
                             val useSmoothCorners by settingsViewModel.useSmoothCorners.collectAsStateWithLifecycle()
                             val highRefreshRate by settingsViewModel.highRefreshRate.collectAsStateWithLifecycle()
-                            val showScrollbar by settingsViewModel.showScrollbar.collectAsStateWithLifecycle()
-                            val seekerAnimationEnabled by settingsViewModel.seekerAnimationEnabled.collectAsStateWithLifecycle()
-                            val seekerAnimationDurationMs by settingsViewModel.seekerAnimationDurationMs.collectAsStateWithLifecycle()
-                            var seekerDurationDraft by remember(categoryId, seekerAnimationDurationMs) {
-                                mutableStateOf(seekerAnimationDurationMs.toFloat())
-                            }
 
                             SettingsSubsection(title = stringResource(R.string.tab_home)) {
                                 SettingsItem(
@@ -927,13 +910,6 @@ fun SettingsCategoryScreen(
                                     checked = highRefreshRate,
                                     onCheckedChange = settingsViewModel::setHighRefreshRate,
                                     leadingIcon = { Icon(Icons.Outlined.Speed, null, tint = MaterialTheme.colorScheme.secondary) }
-                                )
-                                SwitchSettingItem(
-                                    title = stringResource(R.string.settings_show_scrollbar_title),
-                                    subtitle = stringResource(R.string.settings_show_scrollbar_desc),
-                                    checked = showScrollbar,
-                                    onCheckedChange = settingsViewModel::setShowScrollbar,
-                                    leadingIcon = { Icon(Icons.Rounded.UnfoldMore, null, tint = MaterialTheme.colorScheme.secondary) }
                                 )
                                 SettingsItem(
                                     title = stringResource(R.string.blur_settings_title),
@@ -1040,50 +1016,6 @@ fun SettingsCategoryScreen(
                                     onSelectionChanged = { settingsViewModel.setCarouselStyle(it) },
                                     leadingIcon = { Icon(painterResource(R.drawable.rounded_view_carousel_24), null, tint = MaterialTheme.colorScheme.secondary) }
                                 )
-                                SwitchSettingItem(
-                                    title = stringResource(R.string.settings_seeker_animation_title),
-                                    subtitle = stringResource(R.string.settings_seeker_animation_desc),
-                                    checked = seekerAnimationEnabled,
-                                    onCheckedChange = settingsViewModel::setSeekerAnimationEnabled,
-                                    leadingIcon = { Icon(Icons.Rounded.LinearScale, null, tint = MaterialTheme.colorScheme.secondary) }
-                                )
-                                AnimatedVisibility(
-                                    visible = seekerAnimationEnabled,
-                                    enter = expandVertically(animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f)) +
-                                        fadeIn(animationSpec = spring(stiffness = 400f)),
-                                    exit = shrinkVertically(animationSpec = spring(stiffness = 500f)) +
-                                        fadeOut(animationSpec = spring(stiffness = 500f))
-                                ) {
-                                    SliderSettingsItem(
-                                        label = stringResource(R.string.settings_seeker_animation_duration_label),
-                                        value = seekerDurationDraft,
-                                        valueRange = com.unshoo.pixelmusic.data.preferences.MIN_SEEKER_ANIMATION_DURATION_MS.toFloat()..
-                                            com.unshoo.pixelmusic.data.preferences.MAX_SEEKER_ANIMATION_DURATION_MS.toFloat(),
-                                        steps = 20,
-                                        onValueChange = { raw ->
-                                            seekerDurationDraft = (((raw / 50f).roundToInt()) * 50)
-                                                .coerceIn(
-                                                    com.unshoo.pixelmusic.data.preferences.MIN_SEEKER_ANIMATION_DURATION_MS,
-                                                    com.unshoo.pixelmusic.data.preferences.MAX_SEEKER_ANIMATION_DURATION_MS
-                                                )
-                                                .toFloat()
-                                        },
-                                        onValueChangeFinished = {
-                                            val selected = seekerDurationDraft.toInt()
-                                            if (selected != seekerAnimationDurationMs) {
-                                                settingsViewModel.setSeekerAnimationDurationMs(selected)
-                                            }
-                                        },
-                                        valueText = { value ->
-                                            val ms = value.toInt()
-                                            if (ms == com.unshoo.pixelmusic.data.preferences.DEFAULT_SEEKER_ANIMATION_DURATION_MS) {
-                                                "${ms}ms (${context.getString(R.string.settings_seeker_animation_duration_default)})"
-                                            } else {
-                                                "${ms}ms"
-                                            }
-                                        }
-                                    )
-                                }
                             }
 
                             SettingsSubsection(title = stringResource(R.string.setcat_navigation_bar)) {
@@ -1247,75 +1179,6 @@ fun SettingsCategoryScreen(
                                     onCheckedChange = { settingsViewModel.setUseExistingCopies(it) },
                                     leadingIcon = { Icon(Icons.Rounded.MusicNote, null, tint = MaterialTheme.colorScheme.secondary) }
                                 )
-                            }
-                            SettingsSubsection(title = stringResource(R.string.setcat_playback_controls_section)) {
-                                SwitchSettingItem(
-                                    title = stringResource(R.string.setcat_long_press_seek_title),
-                                    subtitle = stringResource(R.string.setcat_long_press_seek_subtitle),
-                                    checked = uiState.longPressSeekEnabled,
-                                    onCheckedChange = { settingsViewModel.setLongPressSeekEnabled(it) },
-                                    leadingIcon = { Icon(Icons.Rounded.FastForward, null, tint = MaterialTheme.colorScheme.secondary) }
-                                )
-                                AnimatedVisibility(
-                                    visible = uiState.longPressSeekEnabled,
-                                    enter = expandVertically() + fadeIn(),
-                                    exit = shrinkVertically() + fadeOut()
-                                ) {
-                                    Column {
-                                        ThemeSelectorItem(
-                                            label = stringResource(R.string.setcat_long_press_seek_mode_label),
-                                            description = stringResource(R.string.setcat_long_press_seek_mode_desc),
-                                            options = mapOf(
-                                                com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.SPEED_BASED.name to
-                                                    stringResource(R.string.setcat_long_press_seek_mode_speed),
-                                                com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.TIME_BASED.name to
-                                                    stringResource(R.string.setcat_long_press_seek_mode_time)
-                                            ),
-                                            selectedKey = uiState.longPressSeekMode.name,
-                                            onSelectionChanged = { key ->
-                                                val mode = if (key == com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.TIME_BASED.name) {
-                                                    com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.TIME_BASED
-                                                } else {
-                                                    com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.SPEED_BASED
-                                                }
-                                                settingsViewModel.setLongPressSeekMode(mode)
-                                            },
-                                            leadingIcon = { Icon(Icons.Outlined.Speed, null, tint = MaterialTheme.colorScheme.secondary) }
-                                        )
-                                        if (uiState.longPressSeekMode == com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.SPEED_BASED) {
-                                            ThemeSelectorItem(
-                                                label = stringResource(R.string.setcat_long_press_seek_speed_label),
-                                                description = stringResource(R.string.setcat_long_press_seek_speed_desc),
-                                                options = mapOf(
-                                                    "1.5" to stringResource(R.string.setcat_long_press_seek_speed_1_5x),
-                                                    "2.0" to stringResource(R.string.setcat_long_press_seek_speed_2x),
-                                                    "3.0" to stringResource(R.string.setcat_long_press_seek_speed_3x),
-                                                    "4.0" to stringResource(R.string.setcat_long_press_seek_speed_4x)
-                                                ),
-                                                selectedKey = listOf("1.5", "2.0", "3.0", "4.0").firstOrNull {
-                                                    kotlin.math.abs(it.toFloat() - uiState.longPressSeekSpeed) < 0.05f
-                                                } ?: "2.0",
-                                                onSelectionChanged = { settingsViewModel.setLongPressSeekSpeed(it.toFloat()) },
-                                                leadingIcon = { Icon(Icons.Rounded.FastForward, null, tint = MaterialTheme.colorScheme.secondary) }
-                                            )
-                                        } else {
-                                            ThemeSelectorItem(
-                                                label = stringResource(R.string.setcat_long_press_seek_time_rate_label),
-                                                description = stringResource(R.string.setcat_long_press_seek_time_rate_desc),
-                                                options = mapOf(
-                                                    "5" to stringResource(R.string.setcat_long_press_seek_time_5s),
-                                                    "10" to stringResource(R.string.setcat_long_press_seek_time_10s),
-                                                    "15" to stringResource(R.string.setcat_long_press_seek_time_15s),
-                                                    "30" to stringResource(R.string.setcat_long_press_seek_time_30s)
-                                                ),
-                                                selectedKey = uiState.longPressSeekTimeRateSeconds.toString()
-                                                    .takeIf { it in listOf("5", "10", "15", "30") } ?: "10",
-                                                onSelectionChanged = { settingsViewModel.setLongPressSeekTimeRateSeconds(it.toInt()) },
-                                                leadingIcon = { Icon(Icons.Rounded.Timer, null, tint = MaterialTheme.colorScheme.secondary) }
-                                            )
-                                        }
-                                    }
-                                }
                             }
                             SettingsSubsection(title = stringResource(R.string.setcat_background_playback)) {
                                 ThemeSelectorItem(

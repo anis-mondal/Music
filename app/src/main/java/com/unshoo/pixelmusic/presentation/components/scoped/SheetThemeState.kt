@@ -17,69 +17,6 @@ import androidx.compose.ui.util.lerp
 import com.unshoo.pixelmusic.data.model.Song
 import com.unshoo.pixelmusic.data.preferences.ThemePreference
 import com.unshoo.pixelmusic.presentation.viewmodel.ColorSchemePair
-import com.unshoo.pixelmusic.ui.theme.DarkColorScheme
-import com.unshoo.pixelmusic.ui.theme.getPaletteColorScheme
-
-/**
- * Effective dark-theme flags resolved independently for the MiniPlayer and FullPlayer.
- */
-internal data class PlayerSurfaceThemeFlags(
-    val isDarkForMini: Boolean,
-    val isDarkForFull: Boolean
-)
-
-/**
- * Resolves whether the MiniPlayer and FullPlayer surfaces should render in dark theme.
- *
- * When the app is in light theme:
- * - Enabling Now Playing blur keeps both the MiniPlayer and FullPlayer dark.
- * - Using the Expressive Now Playing layout (without Kinetic) keeps the MiniPlayer dark.
- */
-internal fun resolvePlayerSurfaceThemeFlags(
-    isAppDarkTheme: Boolean,
-    isNowPlayingBlurEnabled: Boolean,
-    isExpressivePlayerLayout: Boolean
-): PlayerSurfaceThemeFlags {
-    val isDarkForFull = isAppDarkTheme || isNowPlayingBlurEnabled
-    val isDarkForMini = isDarkForFull || isExpressivePlayerLayout
-    return PlayerSurfaceThemeFlags(
-        isDarkForMini = isDarkForMini,
-        isDarkForFull = isDarkForFull
-    )
-}
-
-/**
- * Computes the sheet backdrop color across expansion so a dark MiniPlayer transitions smoothly
- * into a light FullPlayer when the two surfaces use different theme polarities.
- */
-internal fun resolvePlayerSheetBackgroundColor(
-    miniContainerColor: Color,
-    fullContainerColor: Color,
-    expansionFraction: Float
-): Color {
-    if (miniContainerColor == fullContainerColor) return miniContainerColor
-    val transitionProgress = ((expansionFraction - 0.08f) / 0.42f).coerceIn(0f, 1f)
-    return lerp(miniContainerColor, fullContainerColor, transitionProgress)
-}
-
-private fun resolveSystemColorScheme(
-    context: android.content.Context,
-    colorPalette: String,
-    playerThemePreference: String,
-    darkTheme: Boolean,
-    fallbackLightScheme: ColorScheme
-): ColorScheme {
-    return try {
-        getPaletteColorScheme(
-            context = context,
-            palette = colorPalette,
-            darkTheme = darkTheme,
-            forceDynamic = playerThemePreference == ThemePreference.DYNAMIC
-        )
-    } catch (_: Exception) {
-        if (darkTheme) DarkColorScheme else fallbackLightScheme
-    }
-}
 
 /**
  * Theme state for the player sheet.
@@ -95,10 +32,7 @@ internal data class SheetThemeState(
     val isPreparingPlayback: Boolean,
     val miniReadyAlpha: androidx.compose.runtime.State<Float>,
     val miniAppearScale: androidx.compose.runtime.State<Float>,
-    val playerAreaBackground: Color,
-    val fullPlayerAreaBackground: Color,
-    val isDarkForMini: Boolean,
-    val isDarkForFull: Boolean
+    val playerAreaBackground: Color
 )
 
 internal fun resolvePlayerSheetTargetScheme(
@@ -126,9 +60,7 @@ internal fun rememberSheetThemeState(
     themedAlbumArtUri: String?,
     preparingSongId: String?,
     systemColorScheme: ColorScheme,
-    colorPalette: String = "SAGE",
-    isNowPlayingBlurEnabled: Boolean = false,
-    isExpressivePlayerLayout: Boolean = false
+    colorPalette: String = "SAGE"
 ): SheetThemeState {
     val themeContext = androidx.compose.ui.platform.LocalContext.current
     val isAlbumArtTheme = remember(playerThemePreference) {
@@ -136,15 +68,13 @@ internal fun rememberSheetThemeState(
     }
     val hasAlbumArt = !currentSong?.albumArtUriString.isNullOrBlank()
 
-    val themeFlags = remember(isDarkTheme, isNowPlayingBlurEnabled, isExpressivePlayerLayout) {
-        resolvePlayerSurfaceThemeFlags(
-            isAppDarkTheme = isDarkTheme,
-            isNowPlayingBlurEnabled = isNowPlayingBlurEnabled,
-            isExpressivePlayerLayout = isExpressivePlayerLayout
-        )
+    val resolveIsDarkForFull = remember(playerThemePreference, isDarkTheme) {
+        isDarkTheme
     }
-    val resolveIsDarkForFull = themeFlags.isDarkForFull
-    val resolveIsDarkForMini = themeFlags.isDarkForMini
+
+    val resolveIsDarkForMini = remember(playerThemePreference, isDarkTheme) {
+        isDarkTheme
+    }
 
     val activePlayerSchemeForFull = remember(activePlayerSchemePair, resolveIsDarkForFull) {
         activePlayerSchemePair?.let { if (resolveIsDarkForFull) it.dark else it.light }
@@ -186,8 +116,8 @@ internal fun rememberSheetThemeState(
         }
     }
 
-    var lastAlbumSchemeForFull by remember(resolveIsDarkForFull) { mutableStateOf<ColorScheme?>(null) }
-    var lastAlbumSchemeForMini by remember(resolveIsDarkForMini) { mutableStateOf<ColorScheme?>(null) }
+    var lastAlbumSchemeForFull by remember { mutableStateOf<ColorScheme?>(null) }
+    var lastAlbumSchemeForMini by remember { mutableStateOf<ColorScheme?>(null) }
     var lastAlbumSchemeSongId by remember { mutableStateOf<String?>(null) }
 
     // Single consolidated effect: update last known album scheme AND songId together
@@ -214,23 +144,29 @@ internal fun rememberSheetThemeState(
     }
 
     val systemColorSchemeForFull = remember(resolveIsDarkForFull, colorPalette, playerThemePreference, systemColorScheme) {
-        resolveSystemColorScheme(
-            context = themeContext,
-            colorPalette = colorPalette,
-            playerThemePreference = playerThemePreference,
-            darkTheme = resolveIsDarkForFull,
-            fallbackLightScheme = systemColorScheme
-        )
+        try {
+            com.unshoo.pixelmusic.ui.theme.getPaletteColorScheme(
+                context = themeContext,
+                palette = colorPalette,
+                darkTheme = resolveIsDarkForFull,
+                forceDynamic = playerThemePreference == ThemePreference.DYNAMIC
+            )
+        } catch (e: Exception) {
+            systemColorScheme
+        }
     }
 
     val systemColorSchemeForMini = remember(resolveIsDarkForMini, colorPalette, playerThemePreference, systemColorScheme) {
-        resolveSystemColorScheme(
-            context = themeContext,
-            colorPalette = colorPalette,
-            playerThemePreference = playerThemePreference,
-            darkTheme = resolveIsDarkForMini,
-            fallbackLightScheme = systemColorScheme
-        )
+        try {
+            com.unshoo.pixelmusic.ui.theme.getPaletteColorScheme(
+                context = themeContext,
+                palette = colorPalette,
+                darkTheme = resolveIsDarkForMini,
+                forceDynamic = playerThemePreference == ThemePreference.DYNAMIC
+            )
+        } catch (e: Exception) {
+            systemColorScheme
+        }
     }
 
     // Capture nullable var for smart-cast
@@ -295,10 +231,7 @@ internal fun rememberSheetThemeState(
         isPreparingPlayback = isPreparingPlayback,
         miniReadyAlpha = miniReadyAlpha,
         miniAppearScale = miniAppearScale,
-        playerAreaBackground = playerAreaBackground,
-        fullPlayerAreaBackground = albumColorScheme.primaryContainer,
-        isDarkForMini = resolveIsDarkForMini,
-        isDarkForFull = resolveIsDarkForFull
+        playerAreaBackground = playerAreaBackground
     )
 }
 

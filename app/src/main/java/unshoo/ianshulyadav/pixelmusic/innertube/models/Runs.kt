@@ -15,13 +15,13 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class Runs(
-    val runs: List<Run>? = null,
+    val runs: List<Run>?,
 )
 
 @Serializable
 data class Run(
-    val text: String = "",
-    val navigationEndpoint: NavigationEndpoint? = null,
+    val text: String,
+    val navigationEndpoint: NavigationEndpoint?,
 )
 
 fun List<Run>.splitBySeparator(): List<List<Run>> {

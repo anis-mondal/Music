@@ -379,6 +379,9 @@ class PlayerViewModel @Inject constructor(
                 com.unshoo.pixelmusic.data.preferences.SearchSource.LOCAL -> com.unshoo.pixelmusic.data.preferences.SearchSource.ONLINE
             }
             userPreferencesRepository.setSearchSource(next)
+            if (searchQuery.isNotBlank()) {
+                performSearch(searchQuery)
+            }
         }
     }
 
@@ -812,38 +815,6 @@ class PlayerViewModel @Inject constructor(
             initialValue = true
         )
 
-    val longPressSeekEnabled: StateFlow<Boolean> = userPreferencesRepository.longPressSeekEnabledFlow
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.Eagerly,
-            initialValue = true
-        )
-
-    val longPressSeekSpeed: StateFlow<Float> = userPreferencesRepository.longPressSeekSpeedFlow
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.Eagerly,
-            initialValue = com.unshoo.pixelmusic.data.preferences.DEFAULT_LONG_PRESS_SEEK_SPEED
-        )
-
-    val longPressSeekMode: StateFlow<com.unshoo.pixelmusic.data.preferences.LongPressSeekMode> =
-        userPreferencesRepository.longPressSeekModeFlow
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.Eagerly,
-                initialValue = com.unshoo.pixelmusic.data.preferences.LongPressSeekMode.SPEED_BASED
-            )
-
-    val longPressSeekTimeRateSeconds: StateFlow<Int> =
-        userPreferencesRepository.longPressSeekTimeRateSecondsFlow
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.Eagerly,
-                initialValue = com.unshoo.pixelmusic.data.preferences.DEFAULT_LONG_PRESS_SEEK_TIME_RATE_SECONDS
-            )
-
-    val isLongPressSeeking: StateFlow<Boolean> = playbackStateHolder.isLongPressSeeking
-
     // Lyrics sync offset - now managed by LyricsStateHolder
     val currentSongLyricsSyncOffset: StateFlow<Int> = lyricsStateHolder.currentSongSyncOffset
 
@@ -1127,7 +1098,7 @@ class PlayerViewModel @Inject constructor(
             failureMessage = "Failed to build full library queue for songId=%s"
         ) {
             val sortOption = playerUiState.value.currentSongSortOption
-            val storageFilter = libraryStateHolder.getEffectiveStorageFilter()
+            val storageFilter = playerUiState.value.currentStorageFilter
             musicRepository.getSongIdsSorted(sortOption, storageFilter)
         }
     }
@@ -1144,21 +1115,21 @@ class PlayerViewModel @Inject constructor(
             failureMessage = "Failed to build favorites queue for songId=%s"
         ) {
             val sortOption = playerUiState.value.currentFavoriteSortOption
-            val storageFilter = libraryStateHolder.getEffectiveStorageFilter()
+            val storageFilter = playerUiState.value.currentStorageFilter
             musicRepository.getFavoriteSongIdsSorted(sortOption, storageFilter)
         }
     }
 
     suspend fun getSongsForCurrentLibrarySelection(): List<Song> = withContext(Dispatchers.IO) {
         val sortOption = playerUiState.value.currentSongSortOption
-        val storageFilter = libraryStateHolder.getEffectiveStorageFilter()
+        val storageFilter = playerUiState.value.currentStorageFilter
         val sortedIds = musicRepository.getSongIdsSorted(sortOption, storageFilter)
         resolvePlaybackQueueFromSortedIds(sortedIds)
     }
 
     suspend fun getFavoriteSongsForCurrentSelection(): List<Song> = withContext(Dispatchers.IO) {
         val sortOption = playerUiState.value.currentFavoriteSortOption
-        val storageFilter = libraryStateHolder.getEffectiveStorageFilter()
+        val storageFilter = playerUiState.value.currentStorageFilter
         val sortedIds = musicRepository.getFavoriteSongIdsSorted(sortOption, storageFilter)
         resolvePlaybackQueueFromSortedIds(sortedIds)
     }
@@ -1604,7 +1575,7 @@ class PlayerViewModel @Inject constructor(
                         if (qSize > 3) add(queue[(index + 3) % qSize])
                         if (qSize > 1) add(queue[(index - 1 + qSize) % qSize])
                     }.distinctBy { it.id }
-                    artNeighbours.forEachIndexed { artIdx, song ->
+                    artNeighbours.forEach { song ->
                         val artUri = com.unshoo.pixelmusic.utils.MediaItemBuilder.resolveArtworkUri(song.albumArtUriString, song.id, song.youtubeId)
                         if (!artUri.isNullOrBlank()) {
                             com.unshoo.pixelmusic.presentation.components.prefetchSmartImage(
@@ -1612,11 +1583,6 @@ class PlayerViewModel @Inject constructor(
                                 artUri,
                                 com.unshoo.pixelmusic.presentation.components.PlayerCoverTargetSize
                             )
-                            if (artIdx == 0) {
-                                viewModelScope.launch(Dispatchers.IO) {
-                                    com.unshoo.pixelmusic.presentation.components.blur.ArtworkGaussianBlur.load(context, artUri)
-                                }
-                            }
                         }
                     }
                 }
@@ -4076,10 +4042,7 @@ class PlayerViewModel @Inject constructor(
                             val mediaItems = newSongs.map { MediaItemBuilder.build(it) }.toMutableList()
                             if (mediaItems.isNotEmpty()) {
                                 runCatching {
-                                    mediaItems[0] = dualPlayerEngine.preResolveForPlayback(
-                                        mediaItems[0],
-                                        isNextInQueue = true,
-                                    )
+                                    mediaItems[0] = dualPlayerEngine.preResolveForPlayback(mediaItems[0])
                                 }
                             }
                             withContext(Dispatchers.Main) {
@@ -5065,32 +5028,6 @@ class PlayerViewModel @Inject constructor(
         isConfirmed = true
     )
 
-    private fun resolveLosslessResult(
-        mediaId: String?,
-        player: Player? = mediaController,
-    ): com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.Result? {
-        if (mediaId == null) return null
-        val song = _playerUiState.value.currentPlaybackQueue.find { it.id == mediaId }
-            ?: libraryStateHolder.allSongsById.value[mediaId]
-            ?: runCatching { player?.currentMediaItem?.let(::resolveSongFromMediaItem) }.getOrNull()
-        val itemUriStr = runCatching {
-            player?.currentMediaItem?.localConfiguration?.uri?.toString()
-        }.getOrNull()
-        val candidates = listOfNotNull(
-            mediaId.removePrefix("youtube_").removePrefix("monochrome_"),
-            mediaId,
-            song?.youtubeId?.takeIf { it.isNotBlank() },
-            itemUriStr?.takeIf { it.startsWith("youtube://") }?.removePrefix("youtube://"),
-            song?.contentUriString?.takeIf { it.startsWith("youtube://") }?.removePrefix("youtube://"),
-        ).distinct()
-        for (candidate in candidates) {
-            com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.resultFor(candidate)?.let {
-                return it
-            }
-        }
-        return null
-    }
-
     private fun preparePlaybackAudioMetadataForMedia(mediaId: String?) {
         metadataProbeJob?.cancel()
         metadataProbeJob = null
@@ -5101,7 +5038,10 @@ class PlayerViewModel @Inject constructor(
         }
 
         // 1. Check if LosslessStreamResolver has a cached resolution for this track
-        val losslessResult = resolveLosslessResult(mediaId)
+        val cleanMediaId = mediaId.removePrefix("youtube_")
+        val losslessResult = com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver
+            .resultFor(cleanMediaId)
+            ?: com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.resultFor(mediaId)
         if (losslessResult != null) {
             val tag = when {
                 losslessResult.isDolbyAtmos -> "DOLBY ATMOS"
@@ -5181,7 +5121,7 @@ class PlayerViewModel @Inject constructor(
 
         // 3. Online/remote streams (YouTube, JioSaavn):
         val isSaavn = song?.contentUriString?.contains("saavn") == true
-        val videoId = song?.youtubeId ?: mediaId.removePrefix("youtube_")
+        val videoId = song?.youtubeId ?: cleanMediaId
         val ytHelper = com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper
         val mime = ytHelper.streamMimeTypeLruCache.get("${videoId}_high")
             ?: ytHelper.streamMimeTypeLruCache.get("${videoId}_low")
@@ -5232,9 +5172,6 @@ class PlayerViewModel @Inject constructor(
             withContext(Dispatchers.IO) {
                 com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver
                     .setUnifiedSongSourceOverride(context, videoId, unifiedSourceId)
-                if (song.id != videoId) {
-                    com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.clearResolved(song.id)
-                }
                 com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.invalidateStreamCache(videoId)
                 com.unshoo.pixelmusic.data.service.player.StreamChoice.forget(videoId)
                 dualPlayerEngine.invalidateResolvedUri("youtube://$videoId")
@@ -5333,44 +5270,13 @@ class PlayerViewModel @Inject constructor(
             }
 
             val cleanMediaId = mediaId.removePrefix("youtube_")
+            val offered = com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.resultFor(cleanMediaId)
+                ?: com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.resultFor(mediaId)
+
             val playingUri = resolvePlayingUri(player, mediaId)
             val playingUriString = playingUri?.toString().orEmpty()
-            val offered = resolveLosslessResult(mediaId, player)
-            val isLosslessCacheFile = playingUriString.contains("/lossless_cache/") &&
-                playingUriString.endsWith(".flac", ignoreCase = true)
-
-            if (playingUriString.contains("monochrome.st/track/") ||
-                playingUriString.startsWith("monochrome://") ||
-                mediaId.startsWith("monochrome_") ||
-                offered?.source == com.unshoo.pixelmusic.data.lossless.constants.AudioSourceType.MONOCHROME
-            ) {
+            if (playingUriString.contains("monochrome.st/track/") || playingUriString.startsWith("monochrome://") || mediaId.startsWith("monochrome_") || offered?.source == com.unshoo.pixelmusic.data.lossless.constants.AudioSourceType.MONOCHROME) {
                 _playbackAudioMetadata.value = monochromeMetadata(mediaId, offered?.bitrate, offered?.sampleRate, offered?.bitDepth)
-                return@runCatching
-            }
-            if (isLosslessCacheFile && offered == null) {
-                val cachedKey = playingUri?.let(com.unshoo.pixelmusic.data.lossless.cache.LosslessFileCache::extractCacheKey)
-                val cachedMeta = cachedKey?.let {
-                    com.unshoo.pixelmusic.data.lossless.cache.LosslessFileCache.getCachedSourceMetadata(context, it)
-                }
-                val builtIn = cachedMeta?.sourceId?.let(com.unshoo.pixelmusic.data.addons.UnifiedSourceId::builtInTypeOrNull)
-                val cachedSourceName = when {
-                    cachedMeta != null && com.unshoo.pixelmusic.data.addons.UnifiedSourceId.isAddon(cachedMeta.sourceId) ->
-                        cachedMeta.label?.substringBefore(" · ")?.trim()?.takeIf { it.isNotBlank() } ?: cachedMeta.sourceId
-                    builtIn != null -> com.unshoo.pixelmusic.data.addons.UnifiedSourceId.builtInTitle(builtIn)
-                    else -> "Monochrome"
-                }
-                val cachedSampleRate = cachedMeta?.sampleRate ?: 44100
-                val cachedBitDepth = cachedMeta?.bitDepth ?: 16
-                _playbackAudioMetadata.value = PlaybackAudioMetadata(
-                    mediaId = mediaId,
-                    mimeType = "audio/flac",
-                    bitrate = cachedMeta?.bitrate ?: 1411_200,
-                    sampleRate = cachedSampleRate,
-                    bitDepth = cachedBitDepth,
-                    formatTag = if (cachedSampleRate > 48_000 || cachedBitDepth >= 24) "HI-RES LOSSLESS" else "LOSSLESS",
-                    sourceName = cachedSourceName,
-                    isConfirmed = true
-                )
                 return@runCatching
             }
             if (playingUriString.contains("saavncdn.com") || playingUriString.contains("jiosaavn.com")) {
@@ -5430,7 +5336,8 @@ class PlayerViewModel @Inject constructor(
         val playingUriString = uri.toString()
 
         val cleanMediaId = mediaId.removePrefix("youtube_")
-        if (resolveLosslessResult(mediaId, player) != null) return
+        if (com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.resultFor(cleanMediaId) != null ||
+            com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.resultFor(mediaId) != null) return
 
         if (metadata.isConfirmed && (metadata.bitrate ?: 0) >= 65_000 && !metadata.mimeType.isNullOrBlank()) return
 
@@ -7661,61 +7568,15 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    @Volatile
-    private var holdSeekGeneration: Long = 0L
-
     fun seekTo(position: Long) {
-        ++holdSeekGeneration
-        runWhenMediaControllerReady {
-            playbackStateHolder.stopSpeedSeek(commitReverseSeek = false)
-            playbackStateHolder.seekTo(position)
-        }
-    }
-
-    fun startForwardSpeedSeek(
-        mode: com.unshoo.pixelmusic.data.preferences.LongPressSeekMode = longPressSeekMode.value,
-        speed: Float = longPressSeekSpeed.value,
-        timeRateSeconds: Int = longPressSeekTimeRateSeconds.value
-    ) {
-        val generation = ++holdSeekGeneration
-        runWhenMediaControllerReady {
-            if (holdSeekGeneration != generation) return@runWhenMediaControllerReady
-            playbackStateHolder.startForwardLongPressSeek(
-                mode = mode,
-                speed = speed,
-                timeRateSeconds = timeRateSeconds
-            )
-        }
-    }
-
-    fun startReverseSpeedSeek(
-        mode: com.unshoo.pixelmusic.data.preferences.LongPressSeekMode = longPressSeekMode.value,
-        speed: Float = longPressSeekSpeed.value,
-        timeRateSeconds: Int = longPressSeekTimeRateSeconds.value
-    ) {
-        val generation = ++holdSeekGeneration
-        runWhenMediaControllerReady {
-            if (holdSeekGeneration != generation) return@runWhenMediaControllerReady
-            playbackStateHolder.startReverseLongPressSeek(
-                mode = mode,
-                speed = speed,
-                timeRateSeconds = timeRateSeconds
-            )
-        }
-    }
-
-    fun stopSpeedSeek() {
-        ++holdSeekGeneration
-        playbackStateHolder.stopSpeedSeek()
+        runWhenMediaControllerReady { playbackStateHolder.seekTo(position) }
     }
 
     fun nextSong() {
-        ++holdSeekGeneration
         runWhenMediaControllerReady { playbackStateHolder.nextSong() }
     }
 
     fun previousSong() {
-        ++holdSeekGeneration
         runWhenMediaControllerReady { playbackStateHolder.previousSong() }
     }
 
@@ -7898,14 +7759,6 @@ class PlayerViewModel @Inject constructor(
 
     fun performSearch(query: String) {
         searchStateHolder.performSearch(query)
-    }
-
-    fun performSearch(query: String, immediate: Boolean, force: Boolean = true) {
-        searchStateHolder.performSearch(query, immediate = immediate, force = force)
-    }
-
-    fun refreshSearch() {
-        searchStateHolder.refreshCurrentSearch()
     }
 
     fun loadMoreSearch() {
