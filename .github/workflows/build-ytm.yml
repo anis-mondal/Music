@@ -24,17 +24,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ── ধাপ ১: মূল রিপোজিটরি থেকে কোড আনা (ওদের .github ফোল্ডার বাদ দিয়ে) ──
-      - name: Sync code from ThePixelMusic
+      # ── ধাপ ১: মূল রিপোজিটরি থেকে কোড আনা (.github ও সব .md ফাইল বাদ দিয়ে) এবং চেঞ্জলগ তৈরি করা ──
+      - name: Sync code & Generate Changelog from ThePixelMusic
         if: github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true
         run: |
           UPSTREAM_URL="https://github.com/ianshulyadav/ThePixelMusic.git"
-          git clone --depth 1 "$UPSTREAM_URL" upstream_temp
+          git clone --depth 50 "$UPSTREAM_URL" upstream_temp
 
+          NEW_SHA=$(git -C upstream_temp rev-parse HEAD)
+          echo "$NEW_SHA" > /tmp/new_upstream_sha.txt
+
+          OLD_SHA=""
+          if [ -f .last_upstream_sha ]; then
+            OLD_SHA=$(tr -d '[:space:]' < .last_upstream_sha)
+          fi
+
+          if [ -n "$OLD_SHA" ] && git -C upstream_temp cat-file -e "${OLD_SHA}^{commit}" 2>/dev/null; then
+            if [ "$OLD_SHA" = "$NEW_SHA" ]; then
+              echo "NO_NEW_CHANGES" > /tmp/raw_commits.txt
+            else
+              git -C upstream_temp log --no-merges --pretty=format:"%s" "${OLD_SHA}..HEAD" > /tmp/raw_commits.txt
+            fi
+          else
+            git -C upstream_temp log --no-merges -n 10 --pretty=format:"%s" > /tmp/raw_commits.txt
+          fi
+
+          # মূল রিপোজিটরির সব .md ফাইল (README, CONTRIBUTING, CHANGELOG ইত্যাদি) বাদ দেওয়া
+          find upstream_temp -type f -iname '*.md' -delete
+
+          # ওদের .github ফোল্ডার ও .last_upstream_sha বাদ দিয়ে কোড সিঙ্ক করা
           rsync -av --delete \
             --exclude='.git' \
             --exclude='.github' \
             --exclude='upstream_temp' \
+            --exclude='.last_upstream_sha' \
             upstream_temp/ ./
 
           rm -rf upstream_temp
@@ -51,7 +74,7 @@ jobs:
             echo "নতুন কোড সিঙ্ক করা হয়েছে।"
           fi
 
-      # ── ধাপ ২: বর্ধিত Version Code হিসাব করা (প্যাচ করার আগেই) ──
+      # ── ধাপ ২: বর্ধিত Version Code হিসাব করা ──
       - name: Calculate High Version Code
         id: ver
         run: |
@@ -72,7 +95,7 @@ jobs:
           VERSION_NAME=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
           echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
-      # ── ধাপ ৩: প্যাকেজ নেম, ভার্সন কোড, পারমিশন ও Pixel Now Playing নিশ্চিতভাবে প্যাচ করা ──
+      # ── ধাপ ৩: প্যাকেজ নেম, ভার্সন কোড, পারমিশন ও Pixel Now Playing প্যাচ করা ──
       - name: Force Patch Package Name, Version Code & Pixel Now Playing
         env:
           FINAL_VER_CODE: ${{ steps.ver.outputs.code }}
@@ -83,7 +106,6 @@ jobs:
           TARGET_PKG = "com.google.android.apps.youtube.music"
           FINAL_VER = int(os.environ["FINAL_VER_CODE"])
 
-          # ১. gradle.properties-এ APP_VERSION_CODE থাকলে সেটিও আপডেট করা
           if os.path.exists("gradle.properties"):
               with open("gradle.properties", "r", encoding="utf-8") as f:
                   gp = f.read()
@@ -91,19 +113,16 @@ jobs:
               with open("gradle.properties", "w", encoding="utf-8") as f:
                   f.write(gp)
 
-          # ২. app/build.gradle.kts বা app/build.gradle ফাইলের শেষে জোর করে applicationId ও versionCode ওভাররাইড করা
           if os.path.exists("app/build.gradle.kts"):
               with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
                   content = f.read()
 
-              # সরাসরি কোনো applicationId লাইন থাকলে বদলানো
               content = re.sub(
                   r'(applicationId\s*=\s*)[^\n]+',
                   f'\\1"{TARGET_PKG}"',
                   content
               )
 
-              # একদম শেষে ওভাররাইড ব্লক যোগ করা (যাতে কোনো if/else বা variable আর পুরানো নাম রাখতে না পারে)
               override_kts = f"""
 
           // === CUSTOM OVERRIDE ===
@@ -138,7 +157,6 @@ jobs:
                   f.write(content)
               print("Force patched app/build.gradle successfully!")
 
-          # ৩. AndroidManifest.xml-এ পারমিশন/প্রোভাইডার ঠিক করা ও Pixel Now Playing সাপোর্ট যুক্ত করা
           manifest_path = "app/src/main/AndroidManifest.xml"
           if os.path.exists(manifest_path):
               with open(manifest_path, "r", encoding="utf-8") as f:
@@ -155,7 +173,6 @@ jobs:
                   m_content
               )
 
-              # Pixel Now Playing এর জন্য MUSIC_PLAYER ও MEDIA_PLAY_FROM_SEARCH
               now_playing_filters = ""
               if "android.intent.action.MUSIC_PLAYER" not in m_content:
                   now_playing_filters += """
@@ -179,7 +196,6 @@ jobs:
                       count=1
                   )
 
-              # Launcher-এ APP_MUSIC ক্যাটাগরি যুক্ত করা
               if "android.intent.category.APP_MUSIC" not in m_content:
                   m_content = re.sub(
                       r'(<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*/>)',
@@ -237,7 +253,7 @@ jobs:
             -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} \
             -PIS_RELEASE_BUILD=true
 
-      # ── ধাপ ৮: প্যাকেজ নেম ও ভার্সন কোড আসলেই বদলেছে কিনা যাচাই করা ──
+      # ── ধাপ ৮: প্যাকেজ নেম ও ভার্সন কোড যাচাই করা ──
       - name: Verify Package Name & Version Code
         run: |
           BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
@@ -273,3 +289,115 @@ jobs:
           path: app/build/outputs/apk/release/app-universal-release.apk
           if-no-files-found: error
           retention-days: 7
+
+      # ── ধাপ ১০: প্রথমে গুছানো চেঞ্জলগ ও তারপর নিচে ARM64-v8a APK টেলিগ্রামে পাঠানো ──
+      - name: Send Formatted Changelog & ARM64 APK to Telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
+            echo "TG_BOT_TOKEN বা TG_CHAT_ID সেট করা নেই, টেলিগ্রাম আপলোড বাদ দেওয়া হলো।"
+            exit 0
+          fi
+
+          python3 - << 'EOF'
+          import html, os, re
+
+          ver_name = os.environ["VERSION_NAME"]
+          ver_code = os.environ["VERSION_CODE"]
+
+          header = (
+              f"🎵 <b>Custom YTM (PixelMusic) Update</b>\n"
+              f"📦 <b>Version:</b> <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
+              f"📱 <b>Arch:</b> ARM64-v8a\n"
+              f"🆔 <b>Package:</b> <code>com.google.android.apps.youtube.music</code>\n\n"
+          )
+
+          raw_file = "/tmp/raw_commits.txt"
+          lines = []
+          if os.path.exists(raw_file):
+              with open(raw_file, "r", encoding="utf-8") as f:
+                  lines = [l.strip() for l in f if l.strip()]
+
+          if not lines:
+              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• লোকাল কনফিগারেশন বা সেটিংস আপডেট করে নতুন বিল্ড তৈরি করা হয়েছে।"
+          elif lines == ["NO_NEW_CHANGES"]:
+              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• আগের বিল্ডের পর মূল রিপোজিটরিতে নতুন কোনো কোড পরিবর্তন হয়নি (পুনরায় বিল্ড করা হয়েছে)।"
+          else:
+              features, fixes, improvements, others = [], [], [], []
+              for msg in lines:
+                  clean = re.sub(r'^(feat|fix|perf|refactor|ui|style|chore|docs|build|ci)(\([^)]*\))?:\s*', '', msg, flags=re.I).strip()
+                  if not clean:
+                      clean = msg
+                  clean_esc = html.escape(clean)
+                  low = msg.lower()
+
+                  if re.match(r'^feat\b', low) or any(k in low for k in ['add ', 'added ', 'support ', 'new ']):
+                      features.append(f"• {clean_esc}")
+                  elif re.match(r'^fix\b', low) or any(k in low for k in ['fix', 'bug', 'crash', 'resolve', 'issue']):
+                      fixes.append(f"• {clean_esc}")
+                  elif re.match(r'^(perf|refactor|ui|style)\b', low) or any(k in low for k in ['improve', 'update', 'optimiz', 'ui', 'design', 'faster']):
+                      improvements.append(f"• {clean_esc}")
+                  else:
+                      others.append(f"• {clean_esc}")
+
+              sections = []
+              if features:
+                  sections.append("✨ <b>নতুন ফিচার (Features):</b>\n" + "\n".join(features))
+              if fixes:
+                  sections.append("🐛 <b>বাগ ফিক্স (Bug Fixes):</b>\n" + "\n".join(fixes))
+              if improvements:
+                  sections.append("⚡ <b>উন্নতি ও আপডেট (Improvements):</b>\n" + "\n".join(improvements))
+              if others:
+                  sections.append("🔧 <b>অন্যান্য পরিবর্তন (Other Changes):</b>\n" + "\n".join(others))
+
+              body = "\n\n".join(sections)
+
+          full_msg = header + body
+          if len(full_msg) > 3900:
+              full_msg = full_msg[:3850] + "\n\n<i>...এবং আরও কিছু ছোট পরিবর্তন।</i>"
+
+          with open("/tmp/tg_changelog.txt", "w", encoding="utf-8") as f:
+              f.write(full_msg)
+          EOF
+
+          MSG_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -F "chat_id=${TG_CHAT_ID}" \
+            -F "parse_mode=HTML" \
+            -F "disable_web_page_preview=true" \
+            --form-string "text=$(cat /tmp/tg_changelog.txt)")
+
+          echo "Message Response: $MSG_RES"
+          echo "$MSG_RES" | grep -q '"ok":true'
+
+          APK_SRC="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          APK_NAME="YTM-v${VERSION_NAME}-arm64-v8a.apk"
+          cp "$APK_SRC" "$APK_NAME"
+
+          APK_CAPTION="⬇️ YTM v${VERSION_NAME} (ARM64-v8a Release)"
+
+          DOC_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+            -F "chat_id=${TG_CHAT_ID}" \
+            -F "document=@${APK_NAME}" \
+            -F "caption=${APK_CAPTION}")
+
+          echo "APK Upload Response: $DOC_RES"
+          echo "$DOC_RES" | grep -q '"ok":true'
+
+      # ── ধাপ ১১: সফলভাবে আপলোড হয়ে গেলে শেষ কমিট আইডি সেভ রাখা ──
+      - name: Save Last Synced Upstream Commit
+        if: success()
+        run: |
+          if [ -f /tmp/new_upstream_sha.txt ]; then
+            cp /tmp/new_upstream_sha.txt .last_upstream_sha
+            git config user.name "GitHub Action"
+            git config user.email "action@github.com"
+            git add .last_upstream_sha
+            if ! git diff --staged --quiet; then
+              git commit -m "Update last synced upstream marker [skip ci]"
+              git push
+            fi
+          fi
