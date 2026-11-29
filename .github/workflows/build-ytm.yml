@@ -1,17 +1,22 @@
 name: Build Custom YTM (Release APKs)
 
 on:
-  # ১. প্রতিদিন ভারতীয় সময় ভোর ৩:০০ AM (UTC 21:30) অটোমেটিক রান হবে
+  # ১. প্রতিদিন ভারতীয় সময় ভোর ৩:০০ AM (UTC 21:30) অটোমেটিক চেক করবে
   schedule:
     - cron: '30 21 * * *'
 
-  # ২. প্রয়োজনে নিজে থেকে ম্যানুয়ালি রান করার জন্য
+  # ২. ম্যানুয়ালি রান করার জন্য (ডেভেলপারের নতুন পরিবর্তন থাকলেই শুধু বিল্ড হবে)
   workflow_dispatch:
-    inputs:
-      force_build:
-        description: 'ডেভেলপারের নতুন পরিবর্তন না থাকলেও জোর করে APK বিল্ড করবেন?'
-        type: boolean
-        default: false
+
+  # ৩. আপনি নিজে মূল অ্যাপের কোডে কোনো পরিবর্তন করলে রান হবে (YAML বদলালে নয়)
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '.github/**'
+      - '.last_upstream_sha'
+      - '.last_version_name'
+      - '.upstream_url'
+      - '**.md'
 
 permissions:
   contents: write
@@ -26,10 +31,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ── ধাপ ১: মূল রিপোজিটরি চেক, ট্রান্সফার URL হ্যান্ডেল ও পরিবর্তন যাচাই ──
-      - name: Check Upstream, Handle Transfer & Sync Code
+      # ── ধাপ ১: ক্লোন না করেই আপডেট চেক, ট্রান্সফার URL হ্যান্ডেল ও পরিবর্তন থাকলেই শুধু সিঙ্ক করা ──
+      - name: Check Upstream Without Cloning & Sync if Changed
         id: sync
         run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "লোকাল অ্যাপের কোডে সরাসরি পরিবর্তন পাওয়া গেছে, বিল্ড শুরু হচ্ছে..."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            git log -1 --pretty=format:"%s" > /tmp/raw_commits.txt
+
+            OLD_VER=""
+            [ -f .last_version_name ] && OLD_VER=$(tr -d '[:space:]' < .last_version_name)
+            NEW_VER=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
+
+            echo "old_version=$OLD_VER" >> "$GITHUB_OUTPUT"
+            echo "new_version=$NEW_VER" >> "$GITHUB_OUTPUT"
+            if [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$NEW_VER" ]; then
+              echo "is_new_version=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "is_new_version=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
           DEFAULT_URL="https://github.com/ianshulyadav/ThePixelMusic.git"
           if [ -f .upstream_url ]; then
             UPSTREAM_URL=$(tr -d '[:space:]' < .upstream_url)
@@ -37,7 +61,7 @@ jobs:
             UPSTREAM_URL="$DEFAULT_URL"
           fi
 
-          # ১. GitHub API দিয়ে রিপোজিটরির বর্তমান অবস্থা ও ট্রান্সফার হওয়া নতুন URL চেক করা
+          # ১. GitHub API দিয়ে রিপোজিটরির অবস্থা ও ট্রান্সফার হওয়া নতুন URL চেক করা
           REPO_SLUG=$(echo "$UPSTREAM_URL" | sed -E 's|https?://github\.com/||; s|\.git$||')
           API_RAW=$(curl -sL -w "\n%{http_code}" "https://api.github.com/repos/${REPO_SLUG}")
           HTTP_CODE=$(echo "$API_RAW" | tail -n1)
@@ -57,10 +81,43 @@ jobs:
             cat /tmp/error_reason.txt
             exit 1
           else
-            echo "API স্ট্যাটাস $HTTP_CODE (সম্ভবত রেট লিমিট), সরাসরি git clone চেষ্টা করা হচ্ছে..."
+            echo "API স্ট্যাটাস $HTTP_CODE (সম্ভবত রেট লিমিট), সরাসরি git ls-remote দিয়ে চেক করা হচ্ছে..."
           fi
 
-          # ২. মূল রিপোজিটরি ক্লোন করা (রিডাইরেক্ট অটোমেটিক কাজ করবে)
+          # ২. ক্লোন না করেই মূল রিপোজিটরির ডিফল্ট ব্রাঞ্চের সর্বশেষ কমিট আইডি (SHA) বের করা
+          if ! REMOTE_LINE=$(git ls-remote "$UPSTREAM_URL" HEAD 2> /tmp/git_err.txt); then
+            ERR_MSG=$(cat /tmp/git_err.txt)
+            echo "মূল রিপোজিটরি ($UPSTREAM_URL) চেক করা যায়নি। এরর: $ERR_MSG" > /tmp/error_reason.txt
+            cat /tmp/error_reason.txt
+            exit 1
+          fi
+
+          REMOTE_SHA=$(echo "$REMOTE_LINE" | awk '{print $1}' | head -n 1)
+          if [ -z "$REMOTE_SHA" ]; then
+            echo "মূল রিপোজিটরির ডিফল্ট ব্রাঞ্চের কমিট আইডি পাওয়া যায়নি ($UPSTREAM_URL)।" > /tmp/error_reason.txt
+            cat /tmp/error_reason.txt
+            exit 1
+          fi
+
+          OLD_SHA=""
+          if [ -f .last_upstream_sha ]; then
+            OLD_SHA=$(tr -d '[:space:]' < .last_upstream_sha)
+          fi
+
+          echo "Last Built SHA: ${OLD_SHA:-None}"
+          echo "Latest Upstream SHA: $REMOTE_SHA"
+
+          # ৩. আগের বিল্ডের পর কোনো পরিবর্তন না থাকলে ক্লোন না করেই এখানেই থেমে যাওয়া
+          if [ -n "$OLD_SHA" ] && [ "$OLD_SHA" = "$REMOTE_SHA" ]; then
+            echo "আগের বিল্ডের পর মূল রিপোজিটরিতে কোনো পরিবর্তন হয়নি। ক্লোন, বিল্ড এবং টেলিগ্রাম নোটিফিকেশন—সবকিছু স্কিপ করা হলো।"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "নতুন পরিবর্তন পাওয়া গেছে! এখন কোড ক্লোন ও সিঙ্ক করা হচ্ছে..."
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+          # ৪. শুধুমাত্র নতুন পরিবর্তন পাওয়া গেলেই মূল রিপোজিটরি ক্লোন করা
           if ! git clone --depth 50 "$UPSTREAM_URL" upstream_temp 2> /tmp/git_err.txt; then
             ERR_MSG=$(cat /tmp/git_err.txt)
             echo "মূল রিপোজিটরি ($UPSTREAM_URL) ক্লোন করা যায়নি। এরর: $ERR_MSG" > /tmp/error_reason.txt
@@ -71,35 +128,14 @@ jobs:
           NEW_SHA=$(git -C upstream_temp rev-parse HEAD)
           echo "$NEW_SHA" > /tmp/new_upstream_sha.txt
 
-          OLD_SHA=""
-          if [ -f .last_upstream_sha ]; then
-            OLD_SHA=$(tr -d '[:space:]' < .last_upstream_sha)
-          fi
-
-          FORCE_BUILD="${{ inputs.force_build }}"
-
-          # ৩. আগের বিল্ডের পর কোনো পরিবর্তন না হলে এখানেই থেমে যাওয়া
-          if [ -n "$OLD_SHA" ] && [ "$OLD_SHA" = "$NEW_SHA" ] && [ "$FORCE_BUILD" != "true" ]; then
-            echo "আগের বিল্ডের পর ডেভেলপার কোনো নতুন পরিবর্তন করেননি। APK বিল্ড বাদ দেওয়া হলো।"
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            rm -rf upstream_temp
-            exit 0
-          fi
-
-          echo "should_build=true" >> "$GITHUB_OUTPUT"
-
-          # ৪. নতুন পরিবর্তনগুলোর (Commits) তালিকা তৈরি করা
+          # ৫. আগের বিল্ডের পর থেকে নতুন পরিবর্তনগুলোর তালিকা তৈরি করা
           if [ -n "$OLD_SHA" ] && git -C upstream_temp cat-file -e "${OLD_SHA}^{commit}" 2>/dev/null; then
-            if [ "$OLD_SHA" = "$NEW_SHA" ]; then
-              echo "NO_NEW_CHANGES" > /tmp/raw_commits.txt
-            else
-              git -C upstream_temp log --no-merges --pretty=format:"%s" "${OLD_SHA}..HEAD" > /tmp/raw_commits.txt
-            fi
+            git -C upstream_temp log --no-merges --pretty=format:"%s" "${OLD_SHA}..HEAD" > /tmp/raw_commits.txt
           else
             git -C upstream_temp log --no-merges -n 15 --pretty=format:"%s" > /tmp/raw_commits.txt
           fi
 
-          # ৫. মূল রিপোজিটরির সব .md ফাইল বাদ দিয়ে কোড সিঙ্ক করা
+          # ৬. মূল রিপোজিটরির সব .md ফাইল বাদ দিয়ে কোড সিঙ্ক করা
           find upstream_temp -type f -iname '*.md' -delete
 
           rsync -av --delete \
@@ -113,7 +149,7 @@ jobs:
 
           rm -rf upstream_temp
 
-          # ৬. নতুন ভার্সন রিলিজ হয়েছে কিনা তা যাচাই করা
+          # ৭. নতুন ভার্সন রিলিজ হয়েছে কিনা তা যাচাই করা
           OLD_VER=""
           if [ -f .last_version_name ]; then
             OLD_VER=$(tr -d '[:space:]' < .last_version_name)
@@ -399,8 +435,8 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      # ── ধাপ ১০: Gemini AI দিয়ে বাংলায় গুছানো চেঞ্জলগ ও ARM64 APK টেলিগ্রামে পাঠানো ──
-      - name: Generate AI Changelog & Send ARM64 APK to Telegram
+      # ── ধাপ ১০: সম্পূর্ণ বাংলায় AI চেঞ্জলগ (ডাবল বাংলা ব্যাকআপসহ) ও ARM64 APK টেলিগ্রামে পাঠানো ──
+      - name: Generate Bengali AI Changelog & Send ARM64 APK to Telegram
         if: steps.sync.outputs.should_build == 'true'
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -417,7 +453,7 @@ jobs:
           fi
 
           python3 - << 'EOF'
-          import html, json, os, re, urllib.request
+          import html, json, os, re, urllib.request, urllib.parse
 
           ver_name = os.environ["VERSION_NAME"]
           ver_code = os.environ["VERSION_CODE"]
@@ -426,22 +462,21 @@ jobs:
           api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
           if is_new_ver and old_ver:
-              title_line = "🌟⭐ <b>নতুন ভার্সন রিলিজ! (NEW RELEASE)</b> ⭐🌟\n"
-              ver_line = f"🚀 <b>Version:</b> <code>v{html.escape(old_ver)}</code> ➡️ <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
+              title_line = "🌟⭐ <b>নতুন ভার্সন রিলিজ হয়েছে!</b> ⭐🌟\n"
+              ver_line = f"🚀 <b>ভার্সন:</b> <code>v{html.escape(old_ver)}</code> ➡️ <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
           else:
-              title_line = "🎵 <b>Custom YTM (PixelMusic) Update</b>\n"
-              ver_line = f"📦 <b>Version:</b> <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
+              title_line = "🎵 <b>কাস্টম ওয়াইটিএম (PixelMusic) আপডেট</b>\n"
+              ver_line = f"📦 <b>ভার্সন:</b> <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
 
           transfer_note = ""
           if os.path.exists("/tmp/new_upstream_url.txt"):
-              new_url = open("/tmp/new_upstream_url.txt").read().strip()
-              transfer_note = f"🔄 <i>নোট: মূল রিপোজিটরি নতুন ঠিকানায় ট্রান্সফার হয়েছে এবং অটোমেটিক আপডেট করা হয়েছে।</i>\n\n"
+              transfer_note = "🔄 <i>নোট: মূল রিপোজিটরি নতুন ঠিকানায় ট্রান্সফার হয়েছে এবং অটোমেটিক আপডেট করা হয়েছে।</i>\n\n"
 
           header = (
               f"{title_line}"
               f"{ver_line}"
-              f"📱 <b>Arch:</b> ARM64-v8a\n"
-              f"🆔 <b>Package:</b> <code>com.google.android.apps.youtube.music</code>\n\n"
+              f"📱 <b>আর্কিটেকচার:</b> ARM64-v8a\n"
+              f"🆔 <b>প্যাকেজ নেম:</b> <code>com.google.android.apps.youtube.music</code>\n\n"
               f"{transfer_note}"
           )
 
@@ -451,28 +486,57 @@ jobs:
               with open(raw_file, "r", encoding="utf-8") as f:
                   lines = [l.strip() for l in f if l.strip()]
 
+          def get_gemini_models(key):
+              preferred = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+              discovered = []
+              try:
+                  url = f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
+                  with urllib.request.urlopen(url, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      for m in data.get("models", []):
+                          name = m.get("name", "").replace("models/", "")
+                          methods = m.get("supportedGenerationMethods", [])
+                          low_name = name.lower()
+                          if "generateContent" in methods and "flash" in low_name and not any(x in low_name for x in ["tts", "image", "audio", "embedding"]):
+                              discovered.append(name)
+              except Exception as e:
+                  print(f"Model list fetch note: {e}")
+
+              models = []
+              for m in preferred + sorted(discovered, reverse=True):
+                  if m not in models:
+                      models.append(m)
+              return models
+
+          def clean_ai_html(text):
+              text = re.sub(r'^```[a-zA-Z]*\n?', '', text.strip())
+              text = re.sub(r'\n?```$', '', text).strip()
+              text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
+              return text
+
           def generate_ai_summary(commits_list):
               if not api_key:
+                  print("GEMINI_API_KEY পাওয়া যায়নি, অটো-ট্রান্সলেট ব্যাকআপ ব্যবহার করা হচ্ছে।")
                   return None
               commits_text = "\n".join(f"- {c}" for c in commits_list)
               prompt = (
-                  "তুমি একটি অ্যান্ড্রয়েড মিউজিক অ্যাপের (PixelMusic) আপডেট নোট লেখক। "
-                  "নিচে গিটহাবের সর্বশেষ কমিট মেসেজগুলো দেওয়া হলো। এগুলো পড়ে সহজ, প্রাঞ্জল ও সুন্দর বাংলায় "
+                  "তুমি একটি অ্যান্ড্রয়েড মিউজিক অ্যাপের (PixelMusic) বাংলা আপডেট নোট লেখক। "
+                  "নিচে ডেভেলপারের ইংরেজি কমিট মেসেজগুলো দেওয়া হলো। এগুলো পড়ে সম্পূর্ণ সহজ, স্বাভাবিক ও সুন্দর বাংলায় "
                   "একটি গুছানো চেঞ্জলগ (Changelog) তৈরি করো।\n\n"
-                  "নিয়মাবলি:\n"
-                  "১. পরিবর্তনগুলোকে ধরন অনুযায়ী ভাগ করো (যেমন: ✨ <b>নতুন ফিচার:</b>, 🐛 <b>বাগ ফিক্স:</b>, ⚡ <b>উন্নতি ও আপডেট:</b>)। যে বিভাগে কিছু নেই সেটি বাদ দাও।\n"
-                  "২. প্রতিটি পয়েন্টের শুরুতে • (বুলেট চিহ্ন) দাও এবং সাধারণ ব্যবহারকারীরা বুঝতে পারে এমন সহজ বাংলায় লেখো।\n"
-                  "৩. শুধু Telegram HTML ট্যাগ (<b>, <i>, <code>) ব্যবহার করো। কখনোই ** বা ## (Markdown) ব্যবহার করবে না।\n"
-                  "৪. কোনো ভূমিকা বা উপসংহার লিখবে না, সরাসরি চেঞ্জলগ শুরু করবে।\n\n"
+                  "কঠোর নিয়মাবলি:\n"
+                  "১. কোনো ইংরেজি বাক্য রাখবে না—সব পয়েন্ট সহজ বাংলায় বুঝিয়ে লিখবে (খুব পরিচিত টেকনিক্যাল শব্দ যেমন ইকুয়ালাইজার, ক্রসফেড, ইউআই বাংলা অক্ষরে লিখতে পারো)।\n"
+                  "২. পরিবর্তনগুলোকে ধরন অনুযায়ী ভাগ করো: ✨ <b>নতুন ফিচার:</b>, 🐛 <b>বাগ ফিক্স:</b>, ⚡ <b>উন্নতি ও আপডেট:</b>। যে বিভাগে কিছু নেই সেটি বাদ দাও।\n"
+                  "৩. প্রতিটি পয়েন্টের শুরুতে • (বুলেট চিহ্ন) দাও।\n"
+                  "৪. শুধু Telegram HTML ট্যাগ (<b>, <i>, <code>) ব্যবহার করো। কখনোই ** বা ## (Markdown) ব্যবহার করবে না।\n"
+                  "৫. কোনো ভূমিকা বা উপসংহার লিখবে না, সরাসরি চেঞ্জলগ শুরু করবে।\n\n"
                   f"কমিট মেসেজগুলো:\n{commits_text}"
               )
 
-              models = ["gemini-2.5-flash", "gemini-2.0-flash"]
               payload = json.dumps({
                   "contents": [{"parts": [{"text": prompt}]}]
               }).encode("utf-8")
 
-              for model in models:
+              for model in get_gemini_models(api_key):
                   url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
                   req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
                   try:
@@ -480,27 +544,40 @@ jobs:
                           data = json.loads(resp.read().decode("utf-8"))
                           text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
                           if text:
-                              print(f"AI Changelog generated successfully using {model}!")
-                              return text
+                              print(f"Gemini AI দিয়ে বাংলা চেঞ্জলগ তৈরি হয়েছে (মডেল: {model})")
+                              return clean_ai_html(text)
                   except Exception as e:
                       print(f"Model {model} failed: {e}")
               return None
+
+          def translate_to_bn(text):
+              try:
+                  q = urllib.parse.quote(text)
+                  url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=bn&dt=t&q={q}"
+                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      translated = "".join(part[0] for part in data[0] if part and part[0])
+                      return translated.strip() or text
+              except Exception as e:
+                  print(f"Translate fallback failed: {e}")
+                  return text
 
           def generate_fallback_summary(commits_list):
               features, fixes, improvements, others = [], [], [], []
               for msg in commits_list:
                   clean = re.sub(r'^(feat|fix|perf|refactor|ui|style|chore|docs|build|ci)(\([^)]*\))?:\s*', '', msg, flags=re.I).strip()
-                  clean_esc = html.escape(clean or msg)
+                  bn_text = html.escape(translate_to_bn(clean or msg))
                   low = msg.lower()
 
-                  if re.match(r'^feat\b', low) or any(k in low for k in ['add ', 'added ', 'support ', 'new ']):
-                      features.append(f"• {clean_esc}")
-                  elif re.match(r'^fix\b', low) or any(k in low for k in ['fix', 'bug', 'crash', 'resolve', 'issue']):
-                      fixes.append(f"• {clean_esc}")
-                  elif re.match(r'^(perf|refactor|ui|style)\b', low) or any(k in low for k in ['improve', 'update', 'optimiz', 'ui', 'design', 'faster']):
-                      improvements.append(f"• {clean_esc}")
+                  if re.match(r'^feat\b', low) or any(k in low for k in ['add ', 'added ', 'support ', 'new ', 'implement']):
+                      features.append(f"• {bn_text}")
+                  elif re.match(r'^fix\b', low) or any(k in low for k in ['fix', 'bug', 'crash', 'resolve', 'issue', 'prevent', 'revert']):
+                      fixes.append(f"• {bn_text}")
+                  elif re.match(r'^(perf|refactor|ui|style)\b', low) or any(k in low for k in ['improve', 'update', 'optimiz', 'ui', 'design', 'faster', 'smooth', 'normalize']):
+                      improvements.append(f"• {bn_text}")
                   else:
-                      others.append(f"• {clean_esc}")
+                      others.append(f"• {bn_text}")
 
               sections = []
               if features:
@@ -513,8 +590,8 @@ jobs:
                   sections.append("🔧 <b>অন্যান্য পরিবর্তন:</b>\n" + "\n".join(others))
               return "\n\n".join(sections)
 
-          if not lines or lines == ["NO_NEW_CHANGES"]:
-              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• আগের বিল্ডের পর মূল রিপোজিটরিতে নতুন কোনো কোড পরিবর্তন হয়নি (ম্যানুয়ালি পুনরায় বিল্ড করা হয়েছে)।"
+          if not lines:
+              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• অ্যাপের কোডে নতুন পরিবর্তন করে বিল্ড তৈরি করা হয়েছে।"
           else:
               ai_body = generate_ai_summary(lines)
               body = ai_body if ai_body else generate_fallback_summary(lines)
@@ -550,9 +627,9 @@ jobs:
           cp "$APK_SRC" "$APK_NAME"
 
           if [ "$IS_NEW_VERSION" = "true" ]; then
-            APK_CAPTION="⭐⬇️ NEW RELEASE: YTM v${VERSION_NAME} (ARM64-v8a)"
+            APK_CAPTION="⭐⬇️ নতুন রিলিজ: YTM v${VERSION_NAME} (ARM64-v8a)"
           else
-            APK_CAPTION="⬇️ YTM v${VERSION_NAME} (ARM64-v8a Release)"
+            APK_CAPTION="⬇️ YTM v${VERSION_NAME} (ARM64-v8a রিলিজ)"
           fi
 
           DOC_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
@@ -610,7 +687,7 @@ jobs:
           fi
 
           python3 - << 'EOF'
-          import html, json, os, urllib.request
+          import html, json, os, re, urllib.request
 
           api_key = os.environ.get("GEMINI_API_KEY", "").strip()
           run_url = os.environ.get("RUN_URL", "")
@@ -637,7 +714,23 @@ jobs:
                   "contents": [{"parts": [{"text": prompt}]}]
               }).encode("utf-8")
 
-              for model in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+              preferred = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+              discovered = []
+              try:
+                  with urllib.request.urlopen(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=15) as resp:
+                      for m in json.loads(resp.read().decode("utf-8")).get("models", []):
+                          name = m.get("name", "").replace("models/", "")
+                          if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in name.lower():
+                              discovered.append(name)
+              except Exception:
+                  pass
+
+              models = []
+              for m in preferred + sorted(discovered, reverse=True):
+                  if m not in models:
+                      models.append(m)
+
+              for model in models:
                   url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
                   req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
                   try:
@@ -645,13 +738,13 @@ jobs:
                           data = json.loads(resp.read().decode("utf-8"))
                           text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
                           if text:
-                              explanation = text
+                              explanation = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
                               break
                   except Exception as e:
                       print(f"Gemini alert error ({model}): {e}")
 
           msg = (
-              f"⚠️ <b>Custom YTM অটো-বিল্ডে সমস্যা হয়েছে!</b>\n\n"
+              f"⚠️ <b>কাস্টম ওয়াইটিএম অটো-বিল্ডে সমস্যা হয়েছে!</b>\n\n"
               f"{explanation}\n\n"
               f"🔗 <a href=\"{html.escape(run_url)}\">বিস্তারিত লগ দেখুন</a>"
           )
