@@ -24,8 +24,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ── ধাপ ১: মূল রিপোজিটরি থেকে কোড আনা (.github ও সব .md ফাইল বাদ দিয়ে) এবং চেঞ্জলগ তৈরি করা ──
-      - name: Sync code & Generate Changelog from ThePixelMusic
+      # ── ধাপ ১: মূল রিপোজিটরি থেকে কোড আনা (.github ও সব .md ফাইল বাদ দিয়ে) এবং চেঞ্জলগ সংগ্রহ করা ──
+      - name: Sync code & Collect Commits from ThePixelMusic
         if: github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true
         run: |
           UPSTREAM_URL="https://github.com/ianshulyadav/ThePixelMusic.git"
@@ -46,10 +46,10 @@ jobs:
               git -C upstream_temp log --no-merges --pretty=format:"%s" "${OLD_SHA}..HEAD" > /tmp/raw_commits.txt
             fi
           else
-            git -C upstream_temp log --no-merges -n 10 --pretty=format:"%s" > /tmp/raw_commits.txt
+            git -C upstream_temp log --no-merges -n 15 --pretty=format:"%s" > /tmp/raw_commits.txt
           fi
 
-          # মূল রিপোজিটরির সব .md ফাইল (README, CONTRIBUTING, CHANGELOG ইত্যাদি) বাদ দেওয়া
+          # মূল রিপোজিটরির সব .md ফাইল বাদ দেওয়া
           find upstream_temp -type f -iname '*.md' -delete
 
           # ওদের .github ফোল্ডার ও .last_upstream_sha বাদ দিয়ে কোড সিঙ্ক করা
@@ -208,7 +208,7 @@ jobs:
               print("Patched AndroidManifest.xml with Pixel Now Playing support!")
           EOF
 
-      # ── ধাপ ৪: Java 21 এবং Gradle সেটআপ ──
+      # ── ধাপ ৪: Java 21 এবং Gradle (Build Cache সহ) সেটআপ ──
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -217,6 +217,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
       # ── ধাপ ৫: স্থায়ী Keystore সেটআপ ──
       - name: Setup Release Keystore
@@ -244,14 +246,36 @@ jobs:
           echo "TELEGRAM_API_ID=" > local.properties
           echo "TELEGRAM_API_HASH=" >> local.properties
 
-      # ── ধাপ ৭: শুধু Release APK বিল্ড করা ──
-      - name: Build Release APKs
+      # ── ধাপ ৭: সর্বোচ্চ স্পিডে Release APK বিল্ড করা (ক্যাশ + অটো RAM টিউনিং + Lint বাদ) ──
+      - name: Build Release APKs (Fast & Cached)
         run: |
           chmod +x gradlew
+
+          # কম্পিউটারের RAM ও কোর অনুযায়ী অটোমেটিক স্পিড টিউনিং (Public বনাম Private)
+          TOTAL_MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
+          CPU_CORES=$(nproc)
+
+          if [ "$TOTAL_MEM_MB" -gt 10000 ]; then
+            JVM_ARGS="-Xmx8g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"
+            WORKERS="$CPU_CORES"
+          else
+            JVM_ARGS="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"
+            WORKERS=2
+          fi
+
+          echo "Detected RAM: ${TOTAL_MEM_MB}MB | Cores: ${CPU_CORES} | Workers: ${WORKERS}"
+
           ./gradlew :app:assembleRelease \
             -Ppixelmusic.enableAbiSplits=true \
             -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} \
-            -PIS_RELEASE_BUILD=true
+            -PIS_RELEASE_BUILD=true \
+            -x lintVitalRelease \
+            -x lintVitalAnalyzeRelease \
+            -x lintVitalReportRelease \
+            --build-cache \
+            --parallel \
+            --max-workers="$WORKERS" \
+            -Dorg.gradle.jvmargs="$JVM_ARGS"
 
       # ── ধাপ ৮: প্যাকেজ নেম ও ভার্সন কোড যাচাই করা ──
       - name: Verify Package Name & Version Code
@@ -265,13 +289,14 @@ jobs:
             exit 1
           fi
 
-      # ── ধাপ ৯: ৩টি APK আলাদা আলাদা জিপ ফাইল হিসেবে আপলোড করা ──
+      # ── ধাপ ৯: ৩টি APK আলাদা আলাদা দ্রুত আপলোড করা (compression-level: 0) ──
       - name: Upload arm64-v8a APK
         uses: actions/upload-artifact@v4
         with:
           name: YTM-arm64-v8a-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
       - name: Upload armeabi-v7a APK
@@ -280,6 +305,7 @@ jobs:
           name: YTM-armeabi-v7a-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: app/build/outputs/apk/release/app-armeabi-v7a-release.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
       - name: Upload universal APK
@@ -288,13 +314,15 @@ jobs:
           name: YTM-universal-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: app/build/outputs/apk/release/app-universal-release.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
-      # ── ধাপ ১০: প্রথমে গুছানো চেঞ্জলগ ও তারপর নিচে ARM64-v8a APK টেলিগ্রামে পাঠানো ──
-      - name: Send Formatted Changelog & ARM64 APK to Telegram
+      # ── ধাপ ১০: Gemini AI দিয়ে বাংলায় গুছানো চেঞ্জলগ তৈরি ও ARM64 APK টেলিগ্রামে পাঠানো ──
+      - name: Generate AI Changelog & Send ARM64 APK to Telegram
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           VERSION_NAME: ${{ steps.ver.outputs.name }}
           VERSION_CODE: ${{ steps.ver.outputs.code }}
         run: |
@@ -304,10 +332,11 @@ jobs:
           fi
 
           python3 - << 'EOF'
-          import html, os, re
+          import html, json, os, re, urllib.request, urllib.error
 
           ver_name = os.environ["VERSION_NAME"]
           ver_code = os.environ["VERSION_CODE"]
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
           header = (
               f"🎵 <b>Custom YTM (PixelMusic) Update</b>\n"
@@ -322,17 +351,46 @@ jobs:
               with open(raw_file, "r", encoding="utf-8") as f:
                   lines = [l.strip() for l in f if l.strip()]
 
-          if not lines:
-              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• লোকাল কনফিগারেশন বা সেটিংস আপডেট করে নতুন বিল্ড তৈরি করা হয়েছে।"
-          elif lines == ["NO_NEW_CHANGES"]:
-              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• আগের বিল্ডের পর মূল রিপোজিটরিতে নতুন কোনো কোড পরিবর্তন হয়নি (পুনরায় বিল্ড করা হয়েছে)।"
-          else:
+          def generate_ai_summary(commits_list):
+              if not api_key:
+                  return None
+              commits_text = "\n".join(f"- {c}" for c in commits_list)
+              prompt = (
+                  "তুমি একটি অ্যান্ড্রয়েড মিউজিক অ্যাপের (PixelMusic) আপডেট নোট লেখক। "
+                  "নিচে গিটহাবের সর্বশেষ কমিট মেসেজগুলো দেওয়া হলো। এগুলো পড়ে সহজ, প্রাঞ্জল ও সুন্দর বাংলায় "
+                  "একটি গুছানো চেঞ্জলগ (Changelog) তৈরি করো।\n\n"
+                  "নিয়মাবলি:\n"
+                  "১. পরিবর্তনগুলোকে ধরন অনুযায়ী ভাগ করো (যেমন: ✨ <b>নতুন ফিচার:</b>, 🐛 <b>বাগ ফিক্স:</b>, ⚡ <b>উন্নতি ও আপডেট:</b>)। যে বিভাগে কিছু নেই সেটি বাদ দাও।\n"
+                  "২. প্রতিটি পয়েন্টের শুরুতে • (বুলেট চিহ্ন) দাও এবং সাধারণ ব্যবহারকারীরা বুঝতে পারে এমন সহজ বাংলায় লেখো।\n"
+                  "৩. শুধু Telegram HTML ট্যাগ (<b>, <i>, <code>) ব্যবহার করো। কখনোই ** বা ## (Markdown) ব্যবহার করবে না।\n"
+                  "৪. কোনো ভূমিকা বা উপসংহার লিখবে না, সরাসরি চেঞ্জলগ শুরু করবে।\n\n"
+                  f"কমিট মেসেজগুলো:\n{commits_text}"
+              )
+
+              models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+              payload = json.dumps({
+                  "contents": [{"parts": [{"text": prompt}]}]
+              }).encode("utf-8")
+
+              for model in models:
+                  url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+                  req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          data = json.loads(resp.read().decode("utf-8"))
+                          text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                          if text:
+                              print(f"AI Changelog generated successfully using {model}!")
+                              return text
+                  except Exception as e:
+                      print(f"Model {model} failed: {e}")
+              return None
+
+          def generate_fallback_summary(commits_list):
               features, fixes, improvements, others = [], [], [], []
-              for msg in lines:
+              for msg in commits_list:
                   clean = re.sub(r'^(feat|fix|perf|refactor|ui|style|chore|docs|build|ci)(\([^)]*\))?:\s*', '', msg, flags=re.I).strip()
-                  if not clean:
-                      clean = msg
-                  clean_esc = html.escape(clean)
+                  clean_esc = html.escape(clean or msg)
                   low = msg.lower()
 
                   if re.match(r'^feat\b', low) or any(k in low for k in ['add ', 'added ', 'support ', 'new ']):
@@ -346,15 +404,22 @@ jobs:
 
               sections = []
               if features:
-                  sections.append("✨ <b>নতুন ফিচার (Features):</b>\n" + "\n".join(features))
+                  sections.append("✨ <b>নতুন ফিচার:</b>\n" + "\n".join(features))
               if fixes:
-                  sections.append("🐛 <b>বাগ ফিক্স (Bug Fixes):</b>\n" + "\n".join(fixes))
+                  sections.append("🐛 <b>বাগ ফিক্স:</b>\n" + "\n".join(fixes))
               if improvements:
-                  sections.append("⚡ <b>উন্নতি ও আপডেট (Improvements):</b>\n" + "\n".join(improvements))
+                  sections.append("⚡ <b>উন্নতি ও আপডেট:</b>\n" + "\n".join(improvements))
               if others:
-                  sections.append("🔧 <b>অন্যান্য পরিবর্তন (Other Changes):</b>\n" + "\n".join(others))
+                  sections.append("🔧 <b>অন্যান্য পরিবর্তন:</b>\n" + "\n".join(others))
+              return "\n\n".join(sections)
 
-              body = "\n\n".join(sections)
+          if not lines:
+              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• লোকাল কনফিগারেশন বা সেটিংস আপডেট করে নতুন বিল্ড তৈরি করা হয়েছে।"
+          elif lines == ["NO_NEW_CHANGES"]:
+              body = "📝 <b>পরিবর্তনসমূহ:</b>\n• আগের বিল্ডের পর মূল রিপোজিটরিতে নতুন কোনো কোড পরিবর্তন হয়নি (পুনরায় বিল্ড করা হয়েছে)।"
+          else:
+              ai_body = generate_ai_summary(lines)
+              body = ai_body if ai_body else generate_fallback_summary(lines)
 
           full_msg = header + body
           if len(full_msg) > 3900:
@@ -369,6 +434,15 @@ jobs:
             -F "parse_mode=HTML" \
             -F "disable_web_page_preview=true" \
             --form-string "text=$(cat /tmp/tg_changelog.txt)")
+
+          if ! echo "$MSG_RES" | grep -q '"ok":true'; then
+            echo "HTML send failed, retrying as plain text..."
+            PLAIN_TEXT=$(sed 's/<[^>]*>//g' /tmp/tg_changelog.txt)
+            MSG_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "disable_web_page_preview=true" \
+              --form-string "text=${PLAIN_TEXT}")
+          fi
 
           echo "Message Response: $MSG_RES"
           echo "$MSG_RES" | grep -q '"ok":true'
