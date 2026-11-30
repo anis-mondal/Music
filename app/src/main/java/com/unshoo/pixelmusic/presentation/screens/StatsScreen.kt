@@ -45,9 +45,7 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Hearing
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Refresh
-import com.unshoo.pixelmusic.presentation.navigation.Screen
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -363,20 +361,6 @@ fun StatsScreen(
                         onBackClick = { navController.popBackStack() },
                         containerColor = Color.Transparent,
                         actions = {
-                            FilledIconButton(
-                                modifier = Modifier
-                                    .padding(end = 8.dp),
-                                onClick = { navController.navigate(Screen.Recap.route) },
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    contentColor = MaterialTheme.colorScheme.onSurface
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
-                                    contentDescription = "Recap"
-                                )
-                            }
                             FilledIconButton(
                                 modifier = Modifier
                                     .padding(end = 12.dp),

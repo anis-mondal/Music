@@ -830,230 +830,44 @@ class PlaybackStateHolder @Inject constructor(
     /*                               Shuffle & Repeat                             */
     /* -------------------------------------------------------------------------- */
 
-    private data class PreparedQueueReplacement(
-        val mediaItems: List<MediaItem>,
-        val targetIndex: Int
-    )
-
-    private data class PreparedQueueSegments(
-        val beforeCurrent: List<MediaItem>,
-        val afterCurrent: List<MediaItem>
-    )
-
-    private fun reorderQueueInPlace(
-        player: Player,
-        desiredQueue: List<Song>,
-        desiredTags: List<String?>? = null,
-    ): Boolean {
-        if (desiredQueue.isEmpty()) return false
-
-        val currentCount = player.mediaItemCount
-        if (currentCount != desiredQueue.size) {
-            Timber.tag(TAG).w(
-                "Cannot reorder queue in place: size mismatch (player=%d, desired=%d)",
-                currentCount,
-                desiredQueue.size
-            )
-            return false
-        }
-
-        val currentIds = MutableList(currentCount) { index ->
-            player.getMediaItemAt(index).mediaId
-        }
-        val desiredIds = desiredQueue.map { it.id }
-        val tagsToMatch = desiredTags?.takeIf { it.size == desiredIds.size }
-        val currentTags = tagsToMatch?.let {
-            MutableList(currentCount) { index ->
-                MediaItemBuilder.playlistIdOf(player.getMediaItemAt(index))
-            }
-        }
-
-        val currentCounts = currentIds.groupingBy { it }.eachCount()
-        val desiredCounts = desiredIds.groupingBy { it }.eachCount()
-        if (currentCounts != desiredCounts) {
-            Timber.tag(TAG).w("Cannot reorder queue in place: mediaId mismatch")
-            return false
-        }
-
-        for (targetIndex in desiredIds.indices) {
-            val desiredId = desiredIds[targetIndex]
-            val desiredTag = tagsToMatch?.get(targetIndex)
-            val holdsDesiredEntry = { index: Int ->
-                currentIds[index] == desiredId &&
-                    (currentTags == null || currentTags[index] == desiredTag)
-            }
-            if (holdsDesiredEntry(targetIndex)) continue
-
-            var fromIndex = (targetIndex + 1 until currentIds.size).firstOrNull(holdsDesiredEntry)
-            if (fromIndex == null) {
-                if (currentIds[targetIndex] == desiredId) continue
-                fromIndex = (targetIndex + 1 until currentIds.size)
-                    .firstOrNull { currentIds[it] == desiredId }
-            }
-
-            if (fromIndex == null) {
-                Timber.tag(TAG).w(
-                    "Cannot reorder queue in place: target mediaId '%s' not found",
-                    desiredId
-                )
-                return false
-            }
-
-            player.moveMediaItem(fromIndex, targetIndex)
-            val movedId = currentIds.removeAt(fromIndex)
-            currentIds.add(targetIndex, movedId)
-            currentTags?.let { tags -> tags.add(targetIndex, tags.removeAt(fromIndex)) }
-        }
-
-        return true
-    }
-
-    private fun playlistTagsOf(player: Player): List<Pair<String, String?>> =
-        List(player.mediaItemCount) { index ->
-            val item = player.getMediaItemAt(index)
-            item.mediaId to MediaItemBuilder.playlistIdOf(item)
-        }
-
-    private fun playlistIdsLinedUpWith(
-        queue: List<Song>,
-        playlistTags: List<Pair<String, String?>>,
-    ): List<String?>? {
-        if (playlistTags.size != queue.size) return null
-        if (queue.indices.any { index -> playlistTags[index].first != queue[index].id }) return null
-        return playlistTags.map { (_, playlistId) -> playlistId }
-    }
-
-    private fun playlistTagSource(
+    private suspend fun applyNewQueueToPlayer(
         newQueue: List<Song>,
-        newQueueTags: List<String?>?,
-        playlistTags: List<Pair<String, String?>>,
-        keptItem: MediaItem?,
-    ): (Int) -> String? {
-        if (newQueueTags != null && newQueueTags.size == newQueue.size) return newQueueTags::get
-        val tagPool = PlaylistTagPool(playlistTags)
-        keptItem?.let { tagPool.consume(it.mediaId, MediaItemBuilder.playlistIdOf(it)) }
-        return { index -> tagPool.take(newQueue[index].id) }
-    }
-
-    private suspend fun buildQueueReplacement(
-        newQueue: List<Song>,
-        targetIndex: Int,
-        currentMediaItem: MediaItem?,
-        playlistTags: List<Pair<String, String?>>,
-        newQueueTags: List<String?>? = null,
-    ): PreparedQueueReplacement = withContext(Dispatchers.Default) {
-        val safeTargetIndex = targetIndex.coerceIn(0, (newQueue.size - 1).coerceAtLeast(0))
-        val keptCurrentItem = currentMediaItem
-            ?.takeIf { it.mediaId == newQueue.getOrNull(safeTargetIndex)?.id }
-        val tagFor = playlistTagSource(newQueue, newQueueTags, playlistTags, keptCurrentItem)
-        val mediaItems = List(newQueue.size) { index ->
-            keptCurrentItem?.takeIf { index == safeTargetIndex }
-                ?: rebuildQueueItem(newQueue[index], tagFor(index))
-        }
-
-        PreparedQueueReplacement(
-            mediaItems = mediaItems,
-            targetIndex = safeTargetIndex
-        )
-    }
-
-    private fun rebuildQueueItem(song: Song, playlistId: String?): MediaItem =
-        MediaItemBuilder.withPlaylistId(MediaItemBuilder.build(song), playlistId)
-
-    private suspend fun buildQueueSegments(
-        newQueue: List<Song>,
-        currentIndex: Int,
-        currentMediaItem: MediaItem?,
-        playlistTags: List<Pair<String, String?>>,
-        newQueueTags: List<String?>? = null,
-    ): PreparedQueueSegments? = withContext(Dispatchers.Default) {
-        val safeCurrentIndex = currentIndex.coerceIn(0, (newQueue.size - 1).coerceAtLeast(0))
-        val currentQueueSong = newQueue.getOrNull(safeCurrentIndex) ?: return@withContext null
-        if (currentMediaItem == null || currentMediaItem.mediaId != currentQueueSong.id) {
-            return@withContext null
-        }
-
-        val tagFor = playlistTagSource(newQueue, newQueueTags, playlistTags, currentMediaItem)
-        val beforeCurrent = List(safeCurrentIndex) { index ->
-            rebuildQueueItem(newQueue[index], tagFor(index))
-        }
-        val afterStartIndex = safeCurrentIndex + 1
-        val afterCurrent = List((newQueue.size - afterStartIndex).coerceAtLeast(0)) { offset ->
-            val index = afterStartIndex + offset
-            rebuildQueueItem(newQueue[index], tagFor(index))
-        }
-
-        PreparedQueueSegments(
-            beforeCurrent = beforeCurrent,
-            afterCurrent = afterCurrent
-        )
-    }
-
-    private fun replacePlayerQueuePreservingCurrent(
-        player: Player,
-        currentIndex: Int,
-        preparedSegments: PreparedQueueSegments
-    ): Boolean {
-        val mediaItemCount = player.mediaItemCount
-        if (currentIndex !in 0 until mediaItemCount) {
-            return false
-        }
-
-        val afterStartIndex = currentIndex + 1
-        if (preparedSegments.beforeCurrent.size != currentIndex) {
-            return false
-        }
-        if (preparedSegments.afterCurrent.size != (mediaItemCount - afterStartIndex)) {
-            return false
-        }
-
-        if (currentIndex > 0) {
-            player.replaceMediaItems(0, currentIndex, preparedSegments.beforeCurrent)
-        }
-        player.replaceMediaItems(afterStartIndex, mediaItemCount, preparedSegments.afterCurrent)
-        return player.currentMediaItemIndex == currentIndex
-    }
-
-    private fun replacePlayerQueue(
-        player: Player,
-        preparedQueue: PreparedQueueReplacement,
-        currentPosition: Long
+        targetIndex: Int
     ) {
-        val shouldResumePlayback = player.playWhenReady || player.isPlaying
+        if (newQueue.isEmpty()) return
+        val masterPlayer = dualPlayerEngine.masterPlayer
+        val safeTargetIndex = targetIndex.coerceIn(0, (newQueue.size - 1).coerceAtLeast(0))
 
-        player.setMediaItems(
-            preparedQueue.mediaItems,
-            preparedQueue.targetIndex,
-            currentPosition
-        )
+        val (currentMediaItem, currentPosition, shouldResumePlayback) = withContext(Dispatchers.Main) {
+            Triple(
+                masterPlayer.currentMediaItem,
+                masterPlayer.currentPosition,
+                masterPlayer.playWhenReady || masterPlayer.isPlaying
+            )
+        }
 
-        if (shouldResumePlayback) {
-            player.playWhenReady = true
-            if (!player.isPlaying) {
-                player.play()
+        // 1. Map new queue to MediaItem instances (reusing current playing item where possible to prevent pops)
+        val preparedMediaItems = withContext(Dispatchers.Default) {
+            newQueue.mapIndexed { index, song ->
+                if (index == safeTargetIndex && currentMediaItem != null && currentMediaItem.mediaId == song.id) {
+                    currentMediaItem
+                } else {
+                    MediaItemBuilder.build(song)
+                }
             }
         }
-    }
 
-    private fun originalIndexOf(
-        originalQueue: List<Song>,
-        originalTags: List<String?>?,
-        currentSongId: String?,
-        currentMediaItem: MediaItem?,
-    ): Int? {
-        if (
-            originalTags != null &&
-            currentMediaItem != null &&
-            currentMediaItem.mediaId == currentSongId
-        ) {
-            val currentTag = MediaItemBuilder.playlistIdOf(currentMediaItem)
-            originalQueue.indices
-                .firstOrNull { index ->
-                    originalQueue[index].id == currentSongId && originalTags[index] == currentTag
+        // 2. Atomically update the player's timeline on the Main thread.
+        withContext(Dispatchers.Main) {
+            masterPlayer.setMediaItems(preparedMediaItems, safeTargetIndex, currentPosition)
+            if (shouldResumePlayback) {
+                masterPlayer.playWhenReady = true
+                if (!masterPlayer.isPlaying) {
+                    masterPlayer.play()
                 }
-                ?.let { return it }
+            }
+            dualPlayerEngine.cancelNext()
         }
-        return originalQueue.indexOfFirst { it.id == currentSongId }.takeIf { it >= 0 }
     }
 
     fun toggleShuffle(
@@ -1092,16 +906,82 @@ class PlaybackStateHolder @Inject constructor(
             }
         } else {
             shuffleToggleJob = coroutineScope.launch {
-                _stablePlayerState.update { it.copy(isShuffleTransitionInProgress = true) }
+                val isCurrentlyShuffled = _stablePlayerState.value.isShuffleEnabled
+                val targetShuffle = !isCurrentlyShuffled
+                _stablePlayerState.update { it.copy(isShuffleEnabled = targetShuffle, isShuffleTransitionInProgress = true) }
                 try {
-                    val player: Player = mediaController ?: dualPlayerEngine.masterPlayer
-                    if (currentSongs.isEmpty()) return@launch
-
-                    val isCurrentlyShuffled = _stablePlayerState.value.isShuffleEnabled
-
-                    if (!isCurrentlyShuffled) {
-                        shuffleQueue(player, currentSongs, currentSong, updateQueueCallback)
+                    val player = dualPlayerEngine.masterPlayer
+                    val effectiveSongs = if (currentSongs.isNotEmpty()) {
+                        currentSongs
+                    } else if (currentSong != null) {
+                        listOf(currentSong)
                     } else {
+                        emptyList()
+                    }
+
+                    if (effectiveSongs.isEmpty()) {
+                        _stablePlayerState.update { it.copy(isShuffleEnabled = isCurrentlyShuffled) }
+                        return@launch
+                    }
+
+                    val currentMediaId = withContext(Dispatchers.Main) { player.currentMediaItem?.mediaId } ?: currentSong?.id
+                    val playerCurrentIndex = withContext(Dispatchers.Main) { player.currentMediaItemIndex }
+                        .takeIf { it in effectiveSongs.indices }
+                    val currentIndex = when {
+                        playerCurrentIndex != null && currentMediaId != null &&
+                            effectiveSongs.getOrNull(playerCurrentIndex)?.id == currentMediaId -> playerCurrentIndex
+                        playerCurrentIndex != null && currentMediaId == null -> playerCurrentIndex
+                        currentMediaId != null ->
+                            effectiveSongs.indexOfFirst { it.id == currentMediaId }.takeIf { it >= 0 }
+                        else -> null
+                    } ?: 0
+                    val safeCurrentIndex = currentIndex.coerceIn(0, effectiveSongs.lastIndex)
+
+                    if (targetShuffle) {
+                        // Enable Shuffle: save original order before modifying
+                        if (!queueStateHolder.hasOriginalQueue()) {
+                            queueStateHolder.setOriginalQueueOrder(effectiveSongs)
+                        }
+
+                        val newQueue = withContext(Dispatchers.Default) {
+                            val prefix = effectiveSongs.subList(0, safeCurrentIndex + 1)
+                            val upcoming = effectiveSongs.subList(safeCurrentIndex + 1, effectiveSongs.size).shuffled()
+                            prefix + upcoming
+                        }
+
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.reset()
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.suppressRefill(2_500L)
+
+                        // Keep 0..safeCurrentIndex intact so already-played songs never re-enter upcoming queue
+                        applyNewQueueToPlayer(newQueue, targetIndex = safeCurrentIndex)
+
+                        updateQueueCallback(newQueue)
+                        _stablePlayerState.update {
+                            it.copy(
+                                isShuffleEnabled = true,
+                                currentMediaItemIndex = safeCurrentIndex
+                            )
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            player.shuffleModeEnabled = true
+                            (player as? androidx.media3.exoplayer.ExoPlayer)?.setShuffleOrder(
+                                androidx.media3.exoplayer.source.ShuffleOrder.UnshuffledShuffleOrder(newQueue.size)
+                            )
+                        }
+
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.scheduleAdaptiveRefill(
+                            delayMs = 2600L,
+                            forceRefresh = false
+                        )
+
+                        scope?.launch {
+                            if (userPreferencesRepository.persistentShuffleEnabledFlow.first()) {
+                                userPreferencesRepository.setShuffleOn(true)
+                            }
+                        }
+                    } else {
+                        // Disable Shuffle
                         scope?.launch {
                             if (userPreferencesRepository.persistentShuffleEnabledFlow.first()) {
                                 userPreferencesRepository.setShuffleOn(false)
@@ -1110,257 +990,85 @@ class PlaybackStateHolder @Inject constructor(
 
                         if (!queueStateHolder.hasOriginalQueue()) {
                             _stablePlayerState.update { it.copy(isShuffleEnabled = false) }
+                            withContext(Dispatchers.Main) {
+                                player.shuffleModeEnabled = false
+                            }
                             return@launch
                         }
 
                         val originalQueue = queueStateHolder.originalQueueOrder
-                        val originalTags = queueStateHolder.originalQueuePlaylistIds
-                            ?.takeIf { it.size == originalQueue.size }
-                        val wasPlaying = withContext(Dispatchers.Main) { player.isPlaying }
-                        val currentPosition = withContext(Dispatchers.Main) { player.currentPosition }
-                        val currentSongId = currentSong?.id ?: withContext(Dispatchers.Main) { player.currentMediaItem?.mediaId }
-                        val currentMediaItem = withContext(Dispatchers.Main) { player.currentMediaItem }
-                        val playlistTags = withContext(Dispatchers.Main) { playlistTagsOf(player) }
-                        val originalIndex = originalIndexOf(
-                            originalQueue,
-                            originalTags,
-                            currentSongId,
-                            currentMediaItem
-                        )
-
-                        if (originalIndex == null) {
-                            _stablePlayerState.update { it.copy(isShuffleEnabled = false) }
-                            return@launch
+                        val newQueue = withContext(Dispatchers.Default) {
+                            val prefix = effectiveSongs.subList(0, safeCurrentIndex + 1)
+                            val upcoming = effectiveSongs.subList(safeCurrentIndex + 1, effectiveSongs.size)
+                            val originalPositions = HashMap<String, Int>(originalQueue.size)
+                            originalQueue.forEachIndexed { idx, s ->
+                                originalPositions.putIfAbsent(s.id, idx)
+                            }
+                            val sortedUpcoming = upcoming.withIndex()
+                                .sortedWith(compareBy<IndexedValue<Song>>(
+                                    { originalPositions[it.value.id] ?: Int.MAX_VALUE },
+                                    { it.index }
+                                ))
+                                .map { it.value }
+                            prefix + sortedUpcoming
                         }
 
-                        if (originalQueue.size > BULK_REPLACE_THRESHOLD) {
-                            val preservedReplacement = buildQueueSegments(
-                                newQueue = originalQueue,
-                                currentIndex = originalIndex,
-                                currentMediaItem = currentMediaItem,
-                                playlistTags = playlistTags,
-                                newQueueTags = originalTags
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.reset()
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.suppressRefill(2_500L)
+
+                        // Keep 0..safeCurrentIndex intact so already-played songs stay in history
+                        // and unplayed songs return to their original relative order
+                        applyNewQueueToPlayer(newQueue, targetIndex = safeCurrentIndex)
+
+                        updateQueueCallback(newQueue)
+                        _stablePlayerState.update {
+                            it.copy(
+                                isShuffleEnabled = false,
+                                currentMediaItemIndex = safeCurrentIndex
                             )
-                            val replacedInPlace = withContext(Dispatchers.Main) {
-                                preservedReplacement?.let { preparedSegments ->
-                                    replacePlayerQueuePreservingCurrent(player, originalIndex, preparedSegments)
-                                } == true
-                            }
-
-                            if (!replacedInPlace) {
-                                val preparedQueue = buildQueueReplacement(
-                                    newQueue = originalQueue,
-                                    targetIndex = originalIndex,
-                                    currentMediaItem = currentMediaItem,
-                                    playlistTags = playlistTags,
-                                    newQueueTags = originalTags
-                                )
-                                withContext(Dispatchers.Main) {
-                                    replacePlayerQueue(player, preparedQueue, currentPosition)
-                                }
-                            }
-                        } else {
-                            val reordered = withContext(Dispatchers.Main) {
-                                reorderQueueInPlace(player, originalQueue, originalTags)
-                            }
-                            if (!reordered) {
-                                val preservedReplacement = buildQueueSegments(
-                                    newQueue = originalQueue,
-                                    currentIndex = originalIndex,
-                                    currentMediaItem = currentMediaItem,
-                                    playlistTags = playlistTags,
-                                    newQueueTags = originalTags
-                                )
-                                val replacedInPlace = withContext(Dispatchers.Main) {
-                                    preservedReplacement?.let { preparedSegments ->
-                                        replacePlayerQueuePreservingCurrent(player, originalIndex, preparedSegments)
-                                    } == true
-                                }
-
-                                if (!replacedInPlace) {
-                                    val preparedQueue = buildQueueReplacement(
-                                        newQueue = originalQueue,
-                                        targetIndex = originalIndex,
-                                        currentMediaItem = currentMediaItem,
-                                        playlistTags = playlistTags,
-                                        newQueueTags = originalTags
-                                    )
-                                    withContext(Dispatchers.Main) {
-                                        replacePlayerQueue(player, preparedQueue, currentPosition)
-                                    }
-                                }
-                            }
                         }
+                        queueStateHolder.clearOriginalQueue()
 
-                        updateQueueCallback(originalQueue)
-                        _stablePlayerState.update { it.copy(isShuffleEnabled = false) }
                         withContext(Dispatchers.Main) {
-                            dualPlayerEngine.cancelNext()
-                            if (wasPlaying && !player.isPlaying) {
-                                player.play()
-                            }
+                            player.shuffleModeEnabled = false
                         }
+
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.scheduleAdaptiveRefill(
+                            delayMs = 2600L,
+                            forceRefresh = false
+                        )
                     }
                 } catch (e: Exception) {
                     Timber.tag(TAG).e(e, "Error toggling local shuffle")
+                    _stablePlayerState.update { it.copy(isShuffleEnabled = isCurrentlyShuffled) }
                 } finally {
                     lastShuffleToggleFinishedAtMs = SystemClock.elapsedRealtime()
-                    _stablePlayerState.update { it.copy(isShuffleTransitionInProgress = false) }
                     shuffleToggleJob = null
-                }
-            }
-        }
-    }
-
-    /**
-     * Shuffles [currentSongs] with the playing song first and applies it to the player without
-     * interrupting playback. The pre-shuffle order is saved once so shuffle off can restore it.
-     */
-    private suspend fun shuffleQueue(
-        player: Player,
-        currentSongs: List<Song>,
-        currentSong: Song?,
-        updateQueueCallback: (List<Song>) -> Unit
-    ) {
-        var playlistTags = withContext(Dispatchers.Main) { playlistTagsOf(player) }
-        if (!queueStateHolder.hasOriginalQueue()) {
-            queueStateHolder.setOriginalQueueOrder(
-                currentSongs,
-                playlistIdsLinedUpWith(currentSongs, playlistTags)
-            )
-        }
-
-        val currentMediaId = withContext(Dispatchers.Main) { player.currentMediaItem?.mediaId } ?: currentSong?.id
-        val playerCurrentIndex = withContext(Dispatchers.Main) { player.currentMediaItemIndex }
-            .takeIf { it in currentSongs.indices }
-        var currentIndex = when {
-            playerCurrentIndex != null && currentMediaId != null &&
-                currentSongs.getOrNull(playerCurrentIndex)?.id == currentMediaId -> playerCurrentIndex
-            playerCurrentIndex != null && currentMediaId == null -> playerCurrentIndex
-            currentMediaId != null ->
-                currentSongs.indexOfFirst { it.id == currentMediaId }.takeIf { it >= 0 }
-            else -> null
-        } ?: 0
-        var songs = currentSongs
-        val movedToFront = withContext(Dispatchers.Main) {
-            if (
-                currentIndex > 0 &&
-                player.mediaItemCount == currentSongs.size &&
-                player.currentMediaItemIndex == currentIndex
-            ) {
-                player.moveMediaItem(currentIndex, 0)
-                true
-            } else {
-                false
-            }
-        }
-        if (movedToFront) {
-            songs = listOf(currentSongs[currentIndex]) +
-                currentSongs.filterIndexed { index, _ -> index != currentIndex }
-            currentIndex = 0
-            playlistTags = withContext(Dispatchers.Main) { playlistTagsOf(player) }
-        }
-        val (currentPosition, wasPlaying, currentMediaItem) = withContext(Dispatchers.Main) {
-            Triple(player.currentPosition, player.isPlaying, player.currentMediaItem)
-        }
-
-        val shuffledQueue = withContext(Dispatchers.Default) {
-            QueueUtils.buildAnchoredShuffleQueueSuspending(songs, currentIndex)
-        }
-
-        if (currentSongs.size > BULK_REPLACE_THRESHOLD) {
-            val preservedReplacement = buildQueueSegments(
-                newQueue = shuffledQueue,
-                currentIndex = currentIndex,
-                currentMediaItem = currentMediaItem,
-                playlistTags = playlistTags
-            )
-            val replacedInPlace = withContext(Dispatchers.Main) {
-                preservedReplacement?.let { preparedSegments ->
-                    replacePlayerQueuePreservingCurrent(player, currentIndex, preparedSegments)
-                } == true
-            }
-
-            if (!replacedInPlace) {
-                val preparedQueue = buildQueueReplacement(
-                    newQueue = shuffledQueue,
-                    targetIndex = currentIndex,
-                    currentMediaItem = currentMediaItem,
-                    playlistTags = playlistTags
-                )
-                withContext(Dispatchers.Main) {
-                    replacePlayerQueue(player, preparedQueue, currentPosition)
-                }
-            }
-        } else {
-            val reordered = withContext(Dispatchers.Main) {
-                reorderQueueInPlace(player, shuffledQueue)
-            }
-            if (!reordered) {
-                val preservedReplacement = buildQueueSegments(
-                    newQueue = shuffledQueue,
-                    currentIndex = currentIndex,
-                    currentMediaItem = currentMediaItem,
-                    playlistTags = playlistTags
-                )
-                val replacedInPlace = withContext(Dispatchers.Main) {
-                    preservedReplacement?.let { preparedSegments ->
-                        replacePlayerQueuePreservingCurrent(player, currentIndex, preparedSegments)
-                    } == true
-                }
-
-                if (!replacedInPlace) {
-                    val preparedQueue = buildQueueReplacement(
-                        newQueue = shuffledQueue,
-                        targetIndex = currentIndex,
-                        currentMediaItem = currentMediaItem,
-                        playlistTags = playlistTags
-                    )
-                    withContext(Dispatchers.Main) {
-                        replacePlayerQueue(player, preparedQueue, currentPosition)
+                    coroutineScope.launch {
+                        delay(300L)
+                        if (shuffleToggleJob == null) {
+                            _stablePlayerState.update { it.copy(isShuffleTransitionInProgress = false) }
+                        }
                     }
                 }
             }
         }
-
-        updateQueueCallback(shuffledQueue)
-        _stablePlayerState.update { it.copy(isShuffleEnabled = true) }
-        withContext(Dispatchers.Main) {
-            dualPlayerEngine.cancelNext()
-            if (wasPlaying && !player.isPlaying) {
-                player.play()
-            }
-        }
-
-        scope?.launch {
-            if (userPreferencesRepository.persistentShuffleEnabledFlow.first()) {
-                userPreferencesRepository.setShuffleOn(true)
-            }
-        }
     }
 
-    /**
-     * Draws a new shuffled order once a repeat-all queue starts over, so every pass plays in a
-     * fresh order instead of looping the same one.
-     */
-    fun reshuffleForRepeat(
-        currentSongs: List<Song>,
-        currentSong: Song?,
-        updateQueueCallback: (List<Song>) -> Unit
-    ) {
-        if (shuffleToggleJob?.isActive == true || currentSongs.size < 2) return
-        if (!_stablePlayerState.value.isShuffleEnabled) return
-        val coroutineScope = scope ?: return
-        shuffleToggleJob = coroutineScope.launch {
-            _stablePlayerState.update { it.copy(isShuffleTransitionInProgress = true) }
-            try {
-                val player: Player = mediaController ?: dualPlayerEngine.masterPlayer
-                shuffleQueue(player, currentSongs, currentSong, updateQueueCallback)
-            } finally {
-                _stablePlayerState.update { it.copy(isShuffleTransitionInProgress = false) }
-                shuffleToggleJob = null
-            }
+    private fun capQueueAroundCurrent(
+        queue: List<Song>,
+        currentIndex: Int,
+        shuffleOthers: Boolean
+    ): Pair<List<Song>, Int> {
+        // FIX 2: Removed 500-song cap that ruined shuffle for playlists/albums/local/songs list.
+        // Shuffle now operates on the full queue so every track has a chance to be heard.
+        val safeIndex = currentIndex.coerceIn(0, queue.lastIndex)
+        if (shuffleOthers && queue.size > 1) {
+            val currentItem = queue[safeIndex]
+            val others = queue.filterIndexed { index, _ -> index != safeIndex }.shuffled()
+            return (listOf(currentItem) + others) to 0
         }
+        return queue to safeIndex
     }
 
     fun onCleared() {

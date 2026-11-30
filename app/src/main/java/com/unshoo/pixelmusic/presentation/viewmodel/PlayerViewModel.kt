@@ -185,7 +185,6 @@ private const val MAX_ALBUM_BATCH_SELECTION = 6
 private const val SONG_ID_QUERY_CHUNK_SIZE = 900
 private const val HOME_MIX_PREVIEW_LIMIT = 48
 private const val OPTIMISTIC_RESOLVE_BUDGET_MS = 1_500L
-private const val SHUFFLE_ALL_SONG_LIMIT = 10_000
 
 private fun List<Song>.toPlaybackQueue(): ImmutableList<Song> = when (this) {
     is PersistentList<Song> -> this
@@ -2137,12 +2136,10 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun shuffleAllSongs(queueName: String = "All Songs (Shuffled)") {
-        
-        // Load random songs from DB instead of materializing the entire library
         viewModelScope.launch {
-            val randomSongs = musicRepository.getRandomSongs(limit = SHUFFLE_ALL_SONG_LIMIT)
-            if (randomSongs.isNotEmpty()) {
-                playSongsShuffled(randomSongs, queueName, startAtZero = true)
+            val songs = getSongsForCurrentLibrarySelection()
+            if (songs.isNotEmpty()) {
+                playSongsShuffled(songs, queueName, startAtZero = true)
             }
         }
     }
@@ -2160,7 +2157,7 @@ class PlayerViewModel @Inject constructor(
         val action: () -> Unit = {
             Timber.d("[TileDebug] action() invoked")
             viewModelScope.launch {
-                var songs = musicRepository.getRandomSongs(limit = SHUFFLE_ALL_SONG_LIMIT)
+                var songs = musicRepository.getRandomSongs(limit = 500)
                 Timber.d("[TileDebug] Repository returned ${songs.size} random songs immediately")
 
                 if (songs.isEmpty()) {
@@ -2170,7 +2167,7 @@ class PlayerViewModel @Inject constructor(
                     songs = withTimeoutOrNull(30_000L) {
                         var refreshedSongs = emptyList<Song>()
                         while (refreshedSongs.isEmpty()) {
-                            refreshedSongs = musicRepository.getRandomSongs(limit = SHUFFLE_ALL_SONG_LIMIT)
+                            refreshedSongs = musicRepository.getRandomSongs(limit = 500)
                             if (refreshedSongs.isEmpty()) {
                                 delay(500L)
                             }
@@ -2225,9 +2222,14 @@ class PlayerViewModel @Inject constructor(
 
     fun playRandomSong() {
         viewModelScope.launch {
-            val randomSongs = musicRepository.getRandomSongs(limit = SHUFFLE_ALL_SONG_LIMIT)
-            if (randomSongs.isNotEmpty()) {
-                playSongsShuffled(randomSongs, "All Songs (Shuffled)", startAtZero = true)
+            val librarySongs = libraryStateHolder.allSongs.value
+            val songs = if (librarySongs.isNotEmpty()) {
+                librarySongs.toList()
+            } else {
+                musicRepository.getAllSongsOnce()
+            }
+            if (songs.isNotEmpty()) {
+                playSongsShuffled(songs, "All Songs (Shuffled)", startAtZero = true)
             }
         }
     }
@@ -5679,13 +5681,6 @@ class PlayerViewModel @Inject constructor(
                 val currentId = mediaItem?.mediaId
                 if (isStaleDisplayedItem(currentId)) return
                 playbackStateHolder.onPlaybackOccurrenceTransition(currentId)
-                if (
-                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
-                    playerCtrl.repeatMode == Player.REPEAT_MODE_ALL &&
-                    playerCtrl.currentMediaItemIndex == 0
-                ) {
-                    reshuffleForRepeat()
-                }
                 preparePlaybackAudioMetadataForMedia(currentId)
                 if (currentId != null) {
                     scheduleDynamicPlaybackMetadataRefresh(playerCtrl, currentId)
@@ -5900,11 +5895,13 @@ class PlayerViewModel @Inject constructor(
             }
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
                 if (isRemoteSessionControllingPlayback()) return
-                if (shuffleModeEnabled) {
-                    playerCtrl.shuffleModeEnabled = false
-                    if (!playbackStateHolder.stablePlayerState.value.isShuffleEnabled) {
+                if (playbackStateHolder.stablePlayerState.value.isShuffleEnabled != shuffleModeEnabled) {
+                    if (!playbackStateHolder.stablePlayerState.value.isShuffleTransitionInProgress) {
                         toggleShuffle()
                     }
+                }
+                if (!playbackStateHolder.stablePlayerState.value.isShuffleTransitionInProgress) {
+                    updateCurrentPlaybackQueueFromPlayer(playerCtrl)
                 }
             }
             override fun onRepeatModeChanged(repeatMode: Int) {
@@ -5915,7 +5912,9 @@ class PlayerViewModel @Inject constructor(
                 if (isRemoteSessionControllingPlayback()) return
                 syncDisplayedMediaItemIfChanged(playerCtrl)
                 transitionSchedulerJob?.cancel()
-                updateCurrentPlaybackQueueFromPlayer(playerCtrl)
+                if (!playbackStateHolder.stablePlayerState.value.isShuffleTransitionInProgress) {
+                    updateCurrentPlaybackQueueFromPlayer(playerCtrl)
+                }
             }
         }
         playerCtrl.addListener(checkNotNull(mediaControllerPlaybackListener))
@@ -5981,7 +5980,7 @@ class PlayerViewModel @Inject constructor(
             }
 
             // Store the original order so we can "unshuffle" later if the user turns shuffle off
-            queueStateHolder.setOriginalQueueOrder(availableSongs, List(availableSongs.size) { playlistId })
+            queueStateHolder.setOriginalQueueOrder(availableSongs)
 
             // Check if the user wants shuffle to be persistent across different albums
             val isPersistent = !preserveQueueOrder && userPreferencesRepository.persistentShuffleEnabledFlow.first()
@@ -5990,20 +5989,30 @@ class PlayerViewModel @Inject constructor(
             val isShuffleOn = playbackStateHolder.stablePlayerState.value.isShuffleEnabled
 
             // If Persistent Shuffle is OFF, we reset shuffle to "false" every time a new album starts
-            if (!isPersistent) {
+            if (!isPersistent || !isShuffleOn) {
                 playbackStateHolder.updateStablePlayerState { it.copy(isShuffleEnabled = false) }
                 syncShuffleStateWithSession(false)
             }
 
+            // FIX 2: BitChord QueueShuffle pattern — chosen song leads, the rest follow shuffled.
+            // No 500-song cap; works for playlists, albums, local, and songs list alike.
             val finalSongsToPlay = if (isPersistent && isShuffleOn) {
                 withContext(Dispatchers.Default) {
-                    QueueUtils.buildAnchoredShuffleQueueSuspending(
-                        availableSongs,
-                        availableSongs.indexOfFirst { it.id == validStartSong.id }.coerceAtLeast(0)
-                    )
+                    val startIdx = validSongs.indexOfFirst { it.id == validStartSong.id }.coerceAtLeast(0)
+                    val chosen = validSongs[startIdx]
+                    val rest = validSongs.filterIndexed { i, _ -> i != startIdx }
+                    val shuffledRest = rest.shuffled()
+                    // Ensure shuffled rest differs from original if possible
+                    val finalRest = if (shuffledRest == rest && rest.size > 1) {
+                        rest.drop(1) + rest.first()
+                    } else {
+                        shuffledRest
+                    }
+                    listOf(chosen) + finalRest
                 }
             } else {
-                availableSongs
+                // Otherwise, just use the normal sequential order
+                validSongs
             }
             throwIfDirectPlaybackRequestIsStale(requestToken)
 
@@ -6020,23 +6029,20 @@ class PlayerViewModel @Inject constructor(
         songsToPlay: List<Song>, 
         queueName: String = "None", 
         playlistId: String? = null,
-        startAtZero: Boolean = false
+        startAtZero: Boolean = true
     ) {
         cancelPendingFullQueuePlayback()
         val requestToken = beginDirectPlaybackRequest()
         directPlaybackJob = viewModelScope.launch {
             try {
-                val validSongs = hydrateSongsIfNeeded(songsToPlay)
-                throwIfDirectPlaybackRequestIsStale(requestToken)
-
                 val isOnline = connectivityStateHolder.isOnline.value
                 val offlineFilteredSongs = if (!isOnline) {
-                    validSongs.filter { song ->
+                    songsToPlay.filter { song ->
                         com.unshoo.pixelmusic.utils.OfflineAudioResolver.hasOfflineAudio(context, song) ||
                         (song.telegramFileId != null && musicRepository.telegramRepository.isFileCached(song.telegramFileId))
                     }
                 } else {
-                    validSongs
+                    songsToPlay
                 }
 
                 if (offlineFilteredSongs.isEmpty()) {
@@ -6048,11 +6054,9 @@ class PlayerViewModel @Inject constructor(
                     return@launch
                 }
 
-                val result = queueStateHolder.prepareShuffledQueueSuspending(
-                    offlineFilteredSongs,
-                    startAtZero,
-                    playlistId
-                )
+                // FIX 2: No 500-song cap — shuffle operates on full queue
+                val cappedSongs = offlineFilteredSongs
+                val result = queueStateHolder.prepareShuffledQueueSuspending(cappedSongs, startAtZero)
                 throwIfDirectPlaybackRequestIsStale(requestToken)
                 if (result == null) {
                     sendToast(context.getString(R.string.player_no_songs_to_shuffle))
@@ -6062,12 +6066,12 @@ class PlayerViewModel @Inject constructor(
                 val (shuffledQueue, startSong) = result
                 transitionSchedulerJob?.cancel()
 
-                // Optimistically update shuffle state
+                // Optimistically update shuffle state (session player is synced inside internalPlaySongs after queue replacement)
                 playbackStateHolder.updateStablePlayerState { it.copy(isShuffleEnabled = true) }
                 launch { userPreferencesRepository.setShuffleOn(true) }
-                syncShuffleStateWithSession(true)
 
                 internalPlaySongs(shuffledQueue, startSong, queueName, playlistId, requestToken)
+                syncShuffleStateWithSession(true)
                 if (requestToken == directPlaybackToken) {
                     directPlaybackJob = null
                 }
@@ -6353,24 +6357,24 @@ class PlayerViewModel @Inject constructor(
             songsToPlay
         }
         val effectiveStartSongCandidate = coverFilteredSongs.firstOrNull { it.id == startSong.id } ?: coverFilteredSongs.first()
-        // On-device session: the user started a local file or a downloaded song (or Local Mode is
-        // on). Keep the queue on-device only — online-only entries have no audio here and would
-        // break the listening flow — and stop auto-queue from appending online radio songs.
+        // Only restrict queue to on-device songs when Local Mode is enabled or offline.
+        // Previously, if Shuffle randomly picked a local/downloaded startSong while online,
+        // startsOnDevice became true and silently dropped all online YouTube songs (leaving ~140)!
         val isLocalModeOn = runCatching { userPreferencesRepository.localModeEnabledFlow.first() }.getOrDefault(false)
-        val startsOnDevice = isLocalModeOn || effectiveStartSongCandidate.isLocal ||
-            com.unshoo.pixelmusic.utils.OfflineAudioResolver.hasOfflineAudio(context, effectiveStartSongCandidate)
-        val songsToPlay = if (startsOnDevice && coverFilteredSongs.size > 1) {
+        val isOnlineNow = connectivityStateHolder.isOnline.value
+        val restrictToOnDevice = isLocalModeOn || !isOnlineNow
+        val songsToPlay = if (restrictToOnDevice && coverFilteredSongs.size > 1) {
             withContext(Dispatchers.IO) {
                 coverFilteredSongs.filter { s ->
                     s.id == effectiveStartSongCandidate.id || s.isLocal ||
                         com.unshoo.pixelmusic.utils.OfflineAudioResolver.hasOfflineAudio(context, s) ||
-                        (s.telegramFileId != null && !isLocalModeOn && connectivityStateHolder.isOnline.value)
+                        (s.telegramFileId != null && !isLocalModeOn && isOnlineNow)
                 }
             }
         } else {
             coverFilteredSongs
         }
-        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.offlineSessionActive = startsOnDevice
+        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.offlineSessionActive = restrictToOnDevice
         val effectiveStartSong = songsToPlay.firstOrNull { it.id == effectiveStartSongCandidate.id } ?: songsToPlay.first()
         val isOnline = connectivityStateHolder.isOnline.value
         if (!isOnline) {
@@ -6475,10 +6479,23 @@ class PlayerViewModel @Inject constructor(
                     }
 
                     withContext(Dispatchers.Main.immediate) {
+                        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.suppressRefill(2_500L)
                         dualPlayerEngine.cancelNext()
                         val player = dualPlayerEngine.masterPlayer
                         dualPlayerEngine.replacePlaybackQueue(items, startIndex, queueName)
-                        player.shuffleModeEnabled = false
+                        playbackStateHolder.updateStablePlayerState {
+                            it.copy(
+                                currentSong = effectiveStartSong,
+                                currentMediaItemIndex = startIndex
+                            )
+                        }
+                        val isShuffle = playbackStateHolder.stablePlayerState.value.isShuffleEnabled
+                        player.shuffleModeEnabled = isShuffle
+                        if (isShuffle) {
+                            (player as? androidx.media3.exoplayer.ExoPlayer)?.setShuffleOrder(
+                                androidx.media3.exoplayer.source.ShuffleOrder.UnshuffledShuffleOrder(items.size)
+                            )
+                        }
                         player.prepare()
                         player.playWhenReady = true
                         player.play()
@@ -6640,16 +6657,6 @@ class PlayerViewModel @Inject constructor(
                 args
             )
         }
-    }
-
-    private fun reshuffleForRepeat() {
-        playbackStateHolder.reshuffleForRepeat(
-            currentSongs = _playerUiState.value.currentPlaybackQueue.toList(),
-            currentSong = playbackStateHolder.stablePlayerState.value.currentSong,
-            updateQueueCallback = { newQueue ->
-                _playerUiState.update { it.copy(currentPlaybackQueue = newQueue.toPlaybackQueue()) }
-            }
-        )
     }
 
     fun toggleShuffle(currentSongOverride: Song? = null) {
@@ -6882,61 +6889,55 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun addSongToQueue(song: Song) {
+        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.markManualQueueAddition(song)
         if (song.id.startsWith("youtube_") || song.youtubeId != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 saveYoutubeSongsToDb(listOf(song))
             }
         }
-        viewModelScope.launch {
-            var mediaItem = buildPlaybackMediaItem(song)
-            val scheme = mediaItem.localConfiguration?.uri?.scheme
-            if (scheme == "youtube" || scheme == "telegram" || scheme == "gdrive") {
-                mediaItem = withContext(Dispatchers.IO) {
-                    runCatching { dualPlayerEngine.preResolveForPlayback(mediaItem) }
-                        .getOrDefault(mediaItem)
-                }
+        val mediaItem = buildPlaybackMediaItem(song)
+        val uri = mediaItem.localConfiguration?.uri
+        val scheme = uri?.scheme
+        if (uri != null && (scheme == "youtube" || scheme == "telegram" || scheme == "gdrive")) {
+            dualPlayerEngine.kickBackgroundResolve(uri)
+        }
+        runOnMainImmediate {
+            val player = mediaController ?: dualPlayerEngine.masterPlayer
+            player.addMediaItem(mediaItem)
+            if (player.mediaItemCount == 1) {
+                player.prepare()
+                player.play()
             }
-            withContext(Dispatchers.Main.immediate) {
-                val player = mediaController ?: dualPlayerEngine.masterPlayer
-                player.addMediaItem(mediaItem)
-                if (player.mediaItemCount == 1) {
-                    player.prepare()
-                    player.play()
-                }
-                sendToast("Added to queue")
-            }
+            sendToast("Added to queue")
         }
     }
 
     fun addSongNextToQueue(song: Song) {
+        com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager.markManualQueueAddition(song)
         if (song.id.startsWith("youtube_") || song.youtubeId != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 saveYoutubeSongsToDb(listOf(song))
             }
         }
-        viewModelScope.launch {
-            var mediaItem = buildPlaybackMediaItem(song)
-            val scheme = mediaItem.localConfiguration?.uri?.scheme
-            if (scheme == "youtube" || scheme == "telegram" || scheme == "gdrive") {
-                mediaItem = withContext(Dispatchers.IO) {
-                    runCatching { dualPlayerEngine.preResolveForPlayback(mediaItem) }
-                        .getOrDefault(mediaItem)
-                }
+        val mediaItem = buildPlaybackMediaItem(song)
+        val uri = mediaItem.localConfiguration?.uri
+        val scheme = uri?.scheme
+        if (uri != null && (scheme == "youtube" || scheme == "telegram" || scheme == "gdrive")) {
+            dualPlayerEngine.kickBackgroundResolve(uri)
+        }
+        runOnMainImmediate {
+            val player = mediaController ?: dualPlayerEngine.masterPlayer
+            val insertionIndex = if (player.currentMediaItemIndex != C.INDEX_UNSET) {
+                (player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount)
+            } else {
+                player.mediaItemCount
             }
-            withContext(Dispatchers.Main.immediate) {
-                val player = mediaController ?: dualPlayerEngine.masterPlayer
-                val insertionIndex = if (player.currentMediaItemIndex != C.INDEX_UNSET) {
-                    (player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount)
-                } else {
-                    player.mediaItemCount
-                }
-                player.addMediaItem(insertionIndex, mediaItem)
-                if (player.mediaItemCount == 1) {
-                    player.prepare()
-                    player.play()
-                }
-                sendToast("Playing next")
+            player.addMediaItem(insertionIndex, mediaItem)
+            if (player.mediaItemCount == 1) {
+                player.prepare()
+                player.play()
             }
+            sendToast("Playing next")
         }
     }
     private fun buildPlaybackMediaItem(song: Song, playlistId: String? = null): MediaItem {
