@@ -1,322 +1,169 @@
 name: Build Custom YTM (Release APKs)
 
 on:
-  # ১. প্রতিদিন ভারতীয় সময় ভোর ৩:০০ AM (UTC 21:30) অটোমেটিক চেক করবে
+  # প্রতিদিন ভারতীয় সময় ভোর ৩:২১ AM (UTC 21:51) অটোমেটিক চেক করবে
   schedule:
-    - cron: '30 21 * * *'
-
-  # ২. ম্যানুয়ালি রান করার জন্য (নতুন পরিবর্তন থাকলেই শুধু বিল্ড হবে)
-  workflow_dispatch: {}
-
-  # ৩. আপনি নিজে মূল অ্যাপের কোড বদলালে রান হবে (YAML বা স্ট্যাটাস ফাইল বদলালে নয়)
+    - cron: '51 21 * * *'
+  workflow_dispatch:
   push:
     branches: [ main ]
     paths-ignore:
       - '.github/**'
-      - '.last_upstream_sha'
-      - '.last_version_name'
+      - '.last_*'
       - '.upstream_url'
       - '**.md'
 
 permissions:
   contents: write
 
-concurrency:
-  group: build-ytm-release
-  cancel-in-progress: false
-
 jobs:
   build-release:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout own repository
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # ── ধাপ ১: ক্লোন ছাড়াই আপডেট চেক, ট্রান্সফার URL হ্যান্ডেল ও পরিবর্তন থাকলেই শুধু সিঙ্ক করা ──
-      - name: Check Upstream Without Cloning & Sync if Changed
+      # ── ১. ক্লোন ছাড়াই আপডেট চেক, ট্রান্সফার হ্যান্ডেল ও পরিবর্তন থাকলেই সিঙ্ক ──
+      - name: Check Upstream & Sync Code
         id: sync
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo "লোকাল অ্যাপের কোডে সরাসরি পরিবর্তন পাওয়া গেছে, বিল্ড শুরু হচ্ছে..."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             git log -1 --pretty=format:"%s" > /tmp/raw_commits.txt
-
-            OLD_VER=""
-            [ -f .last_version_name ] && OLD_VER=$(tr -d '[:space:]' < .last_version_name)
+            OLD_VER=$( [ -f .last_version_name ] && tr -d '[:space:]' < .last_version_name || echo "" )
             NEW_VER=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
-
             echo "old_version=$OLD_VER" >> "$GITHUB_OUTPUT"
             echo "new_version=$NEW_VER" >> "$GITHUB_OUTPUT"
-            if [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$NEW_VER" ]; then
-              echo "is_new_version=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "is_new_version=false" >> "$GITHUB_OUTPUT"
-            fi
+            [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$NEW_VER" ] && echo "is_new_version=true" >> "$GITHUB_OUTPUT" || echo "is_new_version=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          DEFAULT_URL="https://github.com/ianshulyadav/ThePixelMusic.git"
-          if [ -f .upstream_url ]; then
-            UPSTREAM_URL=$(tr -d '[:space:]' < .upstream_url)
-          else
-            UPSTREAM_URL="$DEFAULT_URL"
-          fi
-
-          # ১. GitHub API দিয়ে রিপোজিটরির অবস্থা ও ট্রান্সফার হওয়া নতুন URL চেক করা
+          UPSTREAM_URL=$( [ -f .upstream_url ] && tr -d '[:space:]' < .upstream_url || echo "https://github.com/ianshulyadav/ThePixelMusic.git" )
           REPO_SLUG=$(echo "$UPSTREAM_URL" | sed -E 's|https?://github\.com/||; s|\.git$||')
-          HTTP_CODE=$(curl -sL -o /tmp/api_body.json -w "%{http_code}" "https://api.github.com/repos/${REPO_SLUG}")
-
-          echo "Upstream Check: $REPO_SLUG (HTTP $HTTP_CODE)"
+          HTTP_CODE=$(curl -sL -o /tmp/api.json -w "%{http_code}" "https://api.github.com/repos/${REPO_SLUG}")
 
           if [ "$HTTP_CODE" = "200" ]; then
-            RESOLVED_URL=$(python3 -c 'import json; print(json.load(open("/tmp/api_body.json")).get("clone_url", ""))' 2>/dev/null || echo "")
+            RESOLVED_URL=$(python3 -c 'import json; print(json.load(open("/tmp/api.json")).get("clone_url", ""))' 2>/dev/null || echo "")
             if [ -n "$RESOLVED_URL" ] && [ "$RESOLVED_URL" != "$UPSTREAM_URL" ]; then
-              echo "রিপোজিটরি নতুন ঠিকানায় ট্রান্সফার হয়েছে: $RESOLVED_URL"
               UPSTREAM_URL="$RESOLVED_URL"
               echo "$RESOLVED_URL" > /tmp/new_upstream_url.txt
             fi
           elif [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "451" ]; then
-            echo "GitHub API HTTP $HTTP_CODE: মূল রিপোজিটরি ($UPSTREAM_URL) পাওয়া যায়নি। এটি প্রাইভেট করা হতে পারে, ডিলিট করা হতে পারে অথবা DMCA-এর কারণে বন্ধ হতে পারে।" > /tmp/error_reason.txt
-            cat /tmp/error_reason.txt
+            echo "মূল রিপোজিটরি ($UPSTREAM_URL) পাওয়া যায়নি (HTTP $HTTP_CODE)। এটি প্রাইভেট, ডিলিট বা বন্ধ হতে পারে।" > /tmp/error_reason.txt
             exit 1
-          else
-            echo "API স্ট্যাটাস $HTTP_CODE (সম্ভবত রেট লিমিট), সরাসরি git ls-remote দিয়ে চেক করা হচ্ছে..."
           fi
 
-          # ২. ক্লোন না করেই মূল রিপোজিটরির ডিফল্ট ব্রাঞ্চের সর্বশেষ কমিট আইডি (SHA) বের করা
           if ! REMOTE_LINE=$(git ls-remote "$UPSTREAM_URL" HEAD 2> /tmp/git_err.txt); then
-            ERR_MSG=$(cat /tmp/git_err.txt)
-            echo "মূল রিপোজিটরি ($UPSTREAM_URL) চেক করা যায়নি। এরর: $ERR_MSG" > /tmp/error_reason.txt
-            cat /tmp/error_reason.txt
+            echo "মূল রিপোজিটরি চেক করা যায়নি: $(cat /tmp/git_err.txt)" > /tmp/error_reason.txt
             exit 1
           fi
 
           REMOTE_SHA=$(echo "$REMOTE_LINE" | awk '{print $1}' | head -n 1)
-          if [ -z "$REMOTE_SHA" ]; then
-            echo "মূল রিপোজিটরির ডিফল্ট ব্রাঞ্চের কমিট আইডি পাওয়া যায়নি ($UPSTREAM_URL)।" > /tmp/error_reason.txt
-            cat /tmp/error_reason.txt
-            exit 1
-          fi
+          OLD_SHA=$( [ -f .last_upstream_sha ] && tr -d '[:space:]' < .last_upstream_sha || echo "" )
+          echo "Last SHA: ${OLD_SHA:-None} | Remote SHA: $REMOTE_SHA"
 
-          OLD_SHA=""
-          if [ -f .last_upstream_sha ]; then
-            OLD_SHA=$(tr -d '[:space:]' < .last_upstream_sha)
-          fi
-
-          echo "Last Built SHA: ${OLD_SHA:-None}"
-          echo "Latest Upstream SHA: $REMOTE_SHA"
-
-          # ৩. আগের বিল্ডের পর কোনো পরিবর্তন না থাকলে ক্লোন না করেই এখানেই থেমে যাওয়া
           if [ -n "$OLD_SHA" ] && [ "$OLD_SHA" = "$REMOTE_SHA" ]; then
-            echo "আগের বিল্ডের পর মূল রিপোজিটরিতে কোনো পরিবর্তন হয়নি। ক্লোন, বিল্ড এবং টেলিগ্রাম নোটিফিকেশন—সবকিছু স্কিপ করা হলো।"
+            echo "কোনো নতুন পরিবর্তন নেই। ক্লোন, বিল্ড এবং টেলিগ্রাম—সব স্কিপ করা হলো।"
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "নতুন পরিবর্তন পাওয়া গেছে! এখন কোড ক্লোন ও সিঙ্ক করা হচ্ছে..."
           echo "should_build=true" >> "$GITHUB_OUTPUT"
-
-          # ৪. শুধুমাত্র নতুন পরিবর্তন পাওয়া গেলেই মূল রিপোজিটরি ক্লোন করা
           if ! git clone --depth 50 "$UPSTREAM_URL" upstream_temp 2> /tmp/git_err.txt; then
-            ERR_MSG=$(cat /tmp/git_err.txt)
-            echo "মূল রিপোজিটরি ($UPSTREAM_URL) ক্লোন করা যায়নি। এরর: $ERR_MSG" > /tmp/error_reason.txt
-            cat /tmp/error_reason.txt
+            echo "রিপোজিটরি ক্লোন করা যায়নি: $(cat /tmp/git_err.txt)" > /tmp/error_reason.txt
             exit 1
           fi
 
-          NEW_SHA=$(git -C upstream_temp rev-parse HEAD)
-          echo "$NEW_SHA" > /tmp/new_upstream_sha.txt
+          git -C upstream_temp rev-parse HEAD > /tmp/new_upstream_sha.txt
 
-          # ৫. আগের বিল্ডের পর থেকে নতুন পরিবর্তনগুলোর তালিকা তৈরি করা
+          HISTORY_RESET="false"
           if [ -n "$OLD_SHA" ] && git -C upstream_temp cat-file -e "${OLD_SHA}^{commit}" 2>/dev/null; then
             git -C upstream_temp log --no-merges --pretty=format:"%s" "${OLD_SHA}..HEAD" > /tmp/raw_commits.txt
           else
-            git -C upstream_temp log --no-merges -n 15 --pretty=format:"%s" > /tmp/raw_commits.txt
+            HISTORY_RESET="true"
+            git -C upstream_temp log --no-merges -n 5 --pretty=format:"%s" > /tmp/raw_commits.txt
           fi
 
-          # ৬. মূল রিপোজিটরির সব .md ফাইল বাদ দিয়ে কোড সিঙ্ক করা
           find upstream_temp -type f -iname '*.md' -delete
-
           rsync -av --delete \
-            --exclude='.git' \
-            --exclude='.github' \
-            --exclude='upstream_temp' \
-            --exclude='.last_upstream_sha' \
-            --exclude='.last_version_name' \
-            --exclude='.upstream_url' \
+            --exclude='.git' --exclude='.github' --exclude='upstream_temp' \
+            --exclude='.last_upstream_sha' --exclude='.last_version_name' --exclude='.upstream_url' \
             upstream_temp/ ./
-
           rm -rf upstream_temp
 
-          # ৭. নতুন ভার্সন রিলিজ হয়েছে কিনা তা যাচাই করা
-          OLD_VER=""
-          if [ -f .last_version_name ]; then
-            OLD_VER=$(tr -d '[:space:]' < .last_version_name)
-          fi
+          OLD_VER=$( [ -f .last_version_name ] && tr -d '[:space:]' < .last_version_name || echo "" )
           NEW_VER=$(grep '^APP_VERSION_NAME=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "custom")
-
           echo "old_version=$OLD_VER" >> "$GITHUB_OUTPUT"
           echo "new_version=$NEW_VER" >> "$GITHUB_OUTPUT"
-
-          if [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$NEW_VER" ]; then
-            echo "is_new_version=true" >> "$GITHUB_OUTPUT"
-            echo "নতুন মেজর ভার্সন রিলিজ শনাক্ত হয়েছে: $OLD_VER -> $NEW_VER"
-          else
-            echo "is_new_version=false" >> "$GITHUB_OUTPUT"
-          fi
+          [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$NEW_VER" ] && echo "is_new_version=true" >> "$GITHUB_OUTPUT" || echo "is_new_version=false" >> "$GITHUB_OUTPUT"
 
           git config user.name "GitHub Action"
           git config user.email "action@github.com"
           git add .
 
-          if git diff --staged --quiet; then
-            echo "লোকাল ফাইলে নতুন কোনো পরিবর্তন নেই।"
-          else
-            git commit -m "Sync upstream code [skip ci]"
-            git push
-            echo "নতুন কোড সিঙ্ক করা হয়েছে।"
+          # ডেভেলপার কমিট হিস্ট্রি মুছে দিলে সংক্ষিপ্ত ফাইল ও কোড পরিবর্তন সংগ্রহ (সর্বোচ্চ ৪০০০ অক্ষর)
+          if [ "$HISTORY_RESET" = "true" ] && ! git diff --staged --quiet; then
+            {
+              echo "=== পরিবর্তিত ফাইলসমূহ ==="
+              (git diff --staged --stat | head -n 40) || true
+              echo "=== প্রধান কোড পরিবর্তন (সংক্ষিপ্ত) ==="
+              (git diff --staged -U0 -- '*.kt' '*.java' '*.xml' '*.kts' | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | head -c 4000) || true
+            } > /tmp/code_diff.txt
           fi
 
-      # ── ধাপ ২: বর্ধিত Version Code হিসাব করা ──
-      - name: Calculate High Version Code
+          git diff --staged --quiet || (git commit -m "Sync upstream code [skip ci]" && git push)
+
+      # ── ২. ভার্সন কোড হিসাব ও প্যাকেজ নেম / Now Playing প্যাচ করা ──
+      - name: Version & Patch App
         id: ver
         if: steps.sync.outputs.should_build == 'true'
         run: |
-          BASE_CODE=$(grep '^APP_VERSION_CODE=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "")
-          if ! [[ "$BASE_CODE" =~ ^[0-9]+$ ]]; then
-            BASE_CODE=$(git rev-list --count HEAD)
-          fi
+          BASE=$(grep '^APP_VERSION_CODE=' gradle.properties 2>/dev/null | cut -d'=' -f2 | tr -d '[:space:]' || echo "")
+          [[ "$BASE" =~ ^[0-9]+$ ]] || BASE=$(git rev-list --count HEAD)
+          FINAL_VER=$(( BASE < 1500000000 ? BASE + 1500000000 : BASE ))
+          echo "code=$FINAL_VER" >> "$GITHUB_OUTPUT"
+          echo "name=${{ steps.sync.outputs.new_version }}" >> "$GITHUB_OUTPUT"
 
-          if [ "$BASE_CODE" -lt 1500000000 ]; then
-            FINAL_VER_CODE=$((BASE_CODE + 1500000000))
-          else
-            FINAL_VER_CODE=$BASE_CODE
-          fi
-
-          echo "code=$FINAL_VER_CODE" >> "$GITHUB_OUTPUT"
-          echo "Final Version Code: $FINAL_VER_CODE"
-
-          VERSION_NAME="${{ steps.sync.outputs.new_version }}"
-          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-
-      # ── ধাপ ৩: প্যাকেজ নেম, ভার্সন কোড, পারমিশন ও Pixel Now Playing প্যাচ করা ──
-      - name: Force Patch Package Name, Version Code & Pixel Now Playing
-        if: steps.sync.outputs.should_build == 'true'
-        env:
-          FINAL_VER_CODE: ${{ steps.ver.outputs.code }}
-        run: |
-          python3 - << 'EOF'
-          import re, os
-
-          TARGET_PKG = "com.google.android.apps.youtube.music"
-          FINAL_VER = int(os.environ["FINAL_VER_CODE"])
+          FINAL_VER="$FINAL_VER" python3 - << 'EOF'
+          import os, re
+          PKG, VER = "com.google.android.apps.youtube.music", int(os.environ["FINAL_VER"])
 
           if os.path.exists("gradle.properties"):
-              with open("gradle.properties", "r", encoding="utf-8") as f:
-                  gp = f.read()
-              gp = re.sub(r'^APP_VERSION_CODE\s*=.*$', f'APP_VERSION_CODE={FINAL_VER}', gp, flags=re.MULTILINE)
-              with open("gradle.properties", "w", encoding="utf-8") as f:
-                  f.write(gp)
+              gp = open("gradle.properties", encoding="utf-8").read()
+              gp = re.sub(r'^APP_VERSION_CODE\s*=.*$', f'APP_VERSION_CODE={VER}', gp, flags=re.M)
+              open("gradle.properties", "w", encoding="utf-8").write(gp)
 
           if os.path.exists("app/build.gradle.kts"):
-              with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
-                  content = f.read()
-
-              content = re.sub(
-                  r'(applicationId\s*=\s*)[^\n]+',
-                  f'\\1"{TARGET_PKG}"',
-                  content
-              )
-
-              override_kts = f"""
-
-          // === CUSTOM OVERRIDE ===
-          android {{
-              defaultConfig {{
-                  applicationId = "{TARGET_PKG}"
-                  versionCode = {FINAL_VER}
-              }}
-          }}
-          """
-              content += override_kts
-              with open("app/build.gradle.kts", "w", encoding="utf-8") as f:
-                  f.write(content)
-              print("Force patched app/build.gradle.kts successfully!")
-
+              c = open("app/build.gradle.kts", encoding="utf-8").read()
+              c = re.sub(r'(applicationId\s*=\s*)[^\n]+', f'\\1"{PKG}"', c)
+              c += f'\nandroid {{ defaultConfig {{ applicationId = "{PKG}"; versionCode = {VER} }} }}\n'
+              open("app/build.gradle.kts", "w", encoding="utf-8").write(c)
           elif os.path.exists("app/build.gradle"):
-              with open("app/build.gradle", "r", encoding="utf-8") as f:
-                  content = f.read()
+              c = open("app/build.gradle", encoding="utf-8").read()
+              c += f'\nandroid {{ defaultConfig {{ applicationId "{PKG}"; versionCode {VER} }} }}\n'
+              open("app/build.gradle", "w", encoding="utf-8").write(c)
 
-              override_groovy = f"""
-
-          // === CUSTOM OVERRIDE ===
-          android {{
-              defaultConfig {{
-                  applicationId "{TARGET_PKG}"
-                  versionCode {FINAL_VER}
-              }}
-          }}
-          """
-              content += override_groovy
-              with open("app/build.gradle", "w", encoding="utf-8") as f:
-                  f.write(content)
-              print("Force patched app/build.gradle successfully!")
-
-          manifest_path = "app/src/main/AndroidManifest.xml"
-          if os.path.exists(manifest_path):
-              with open(manifest_path, "r", encoding="utf-8") as f:
-                  m_content = f.read()
-
-              m_content = re.sub(
-                  r'(android:authorities\s*=\s*")com\.unshoo\.pixelmusic([^"]*")',
-                  r'\1${applicationId}\2',
-                  m_content
-              )
-              m_content = re.sub(
-                  r'(<(?:uses-)?permission[^>]*android:name\s*=\s*")com\.unshoo\.pixelmusic([^"]*")',
-                  r'\1${applicationId}\2',
-                  m_content
-              )
-
-              now_playing_filters = ""
-              if "android.intent.action.MUSIC_PLAYER" not in m_content:
-                  now_playing_filters += """
-            <intent-filter>
-                <action android:name="android.intent.action.MUSIC_PLAYER" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>"""
-
-              if "android.media.action.MEDIA_PLAY_FROM_SEARCH" not in m_content:
-                  now_playing_filters += """
-            <intent-filter>
-                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>"""
-
-              if now_playing_filters:
-                  m_content = re.sub(
-                      r'(<activity[^>]*MainActivity[^>]*>)',
-                      r'\1' + now_playing_filters,
-                      m_content,
-                      count=1
-                  )
-
-              if "android.intent.category.APP_MUSIC" not in m_content:
-                  m_content = re.sub(
-                      r'(<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*/>)',
-                      r'\1\n                <category android:name="android.intent.category.APP_MUSIC" />',
-                      m_content
-                  )
-
-              with open(manifest_path, "w", encoding="utf-8") as f:
-                  f.write(m_content)
-              print("Patched AndroidManifest.xml with Pixel Now Playing support!")
+          mp = "app/src/main/AndroidManifest.xml"
+          if os.path.exists(mp):
+              m = open(mp, encoding="utf-8").read()
+              m = re.sub(r'(android:authorities\s*=\s*")com\.unshoo\.pixelmusic([^"]*")', r'\1${applicationId}\2', m)
+              m = re.sub(r'(<(?:uses-)?permission[^>]*android:name\s*=\s*")com\.unshoo\.pixelmusic([^"]*")', r'\1${applicationId}\2', m)
+              filters = ""
+              if "android.intent.action.MUSIC_PLAYER" not in m:
+                  filters += '\n<intent-filter><action android:name="android.intent.action.MUSIC_PLAYER"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>'
+              if "android.media.action.MEDIA_PLAY_FROM_SEARCH" not in m:
+                  filters += '\n<intent-filter><action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>'
+              if filters:
+                  m = re.sub(r'(<activity[^>]*MainActivity[^>]*>)', r'\1' + filters, m, count=1)
+              if "android.intent.category.APP_MUSIC" not in m:
+                  m = re.sub(r'(<category\s+android:name="android\.intent\.category\.LAUNCHER"\s*/>)', r'\1\n<category android:name="android.intent.category.APP_MUSIC"/>', m)
+              open(mp, "w", encoding="utf-8").write(m)
           EOF
 
-      # ── ধাপ ৪: Java 21 এবং Gradle (Build Cache সহ) সেটআপ ──
+      # ── ৩. JDK 21 ও Gradle ক্যাশ সেটআপ ──
       - name: Set up JDK 21
         if: steps.sync.outputs.should_build == 'true'
         uses: actions/setup-java@v4
@@ -330,90 +177,48 @@ jobs:
         with:
           cache-read-only: false
 
-      # ── ধাপ ৫: স্থায়ী Keystore সেটআপ ──
-      - name: Setup Release Keystore
+      # ── ৪. Keystore, ফাস্ট বিল্ড ও প্যাকেজ নেম যাচাই ──
+      - name: Build & Verify Release APKs
         if: steps.sync.outputs.should_build == 'true'
         run: |
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
             echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > vz-pixelmusic.jks
-            echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}" > keystore.properties
-            echo "keyAlias=${{ secrets.KEY_ALIAS }}" >> keystore.properties
-            echo "keyPassword=${{ secrets.KEY_PASSWORD }}" >> keystore.properties
-            echo "আপনার স্থায়ী Keystore ব্যবহার করা হচ্ছে।"
+            printf "storePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" "${{ secrets.KEYSTORE_PASSWORD }}" "${{ secrets.KEY_ALIAS }}" "${{ secrets.KEY_PASSWORD }}" > keystore.properties
           else
-            keytool -genkey -v -keystore vz-pixelmusic.jks \
-              -alias tempkey -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass temppass123 -keypass temppass123 \
-              -dname "CN=CustomYTM, OU=Personal, O=Personal, L=IN, S=WB, C=IN"
-            echo "storePassword=temppass123" > keystore.properties
-            echo "keyAlias=tempkey" >> keystore.properties
-            echo "keyPassword=temppass123" >> keystore.properties
-            echo "আপাতত টেম্পোরারি Keystore তৈরি করা হয়েছে।"
+            keytool -genkey -v -keystore vz-pixelmusic.jks -alias tempkey -keyalg RSA -keysize 2048 -validity 10000 -storepass temppass123 -keypass temppass123 -dname "CN=CustomYTM, OU=Personal, O=Personal, L=IN, S=WB, C=IN"
+            printf "storePassword=temppass123\nkeyAlias=tempkey\nkeyPassword=temppass123\n" > keystore.properties
+          fi
+          printf "TELEGRAM_API_ID=\nTELEGRAM_API_HASH=\n" > local.properties
+
+          MEM=$(free -m | awk '/^Mem:/{print $2}')
+          if [ "$MEM" -gt 10000 ]; then
+            JVM="-Xmx8g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"; WORKERS=$(nproc)
+          else
+            JVM="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"; WORKERS=2
           fi
 
-      # ── ধাপ ৬: খালি local.properties ──
-      - name: Create empty local.properties
-        if: steps.sync.outputs.should_build == 'true'
-        run: |
-          echo "TELEGRAM_API_ID=" > local.properties
-          echo "TELEGRAM_API_HASH=" >> local.properties
-
-      # ── ধাপ ৭: সর্বোচ্চ স্পিডে Release APK বিল্ড করা (ক্যাশ + অটো RAM টিউনিং + Lint বাদ) ──
-      - name: Build Release APKs (Fast & Cached)
-        if: steps.sync.outputs.should_build == 'true'
-        run: |
           chmod +x gradlew
-
-          TOTAL_MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
-          CPU_CORES=$(nproc)
-
-          if [ "$TOTAL_MEM_MB" -gt 10000 ]; then
-            JVM_ARGS="-Xmx8g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"
-            WORKERS="$CPU_CORES"
-          else
-            JVM_ARGS="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"
-            WORKERS=2
-          fi
-
-          echo "Detected RAM: ${TOTAL_MEM_MB}MB | Cores: ${CPU_CORES} | Workers: ${WORKERS}"
-
-          if ! ./gradlew :app:assembleRelease \
-            -Ppixelmusic.enableAbiSplits=true \
-            -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} \
-            -PIS_RELEASE_BUILD=true \
-            -x lintVitalRelease \
-            -x lintVitalAnalyzeRelease \
-            -x lintVitalReportRelease \
-            --build-cache \
-            --parallel \
-            --max-workers="$WORKERS" \
-            -Dorg.gradle.jvmargs="$JVM_ARGS"; then
-            echo "Gradle দিয়ে Release APK বিল্ড করার সময় টেকনিক্যাল এরর হয়েছে (সম্ভবত মূল ডেভেলপারের নতুন কোডে কম্পাইল এরর অথবা মেমোরি সমস্যা)।" > /tmp/error_reason.txt
+          if ! ./gradlew :app:assembleRelease -Ppixelmusic.enableAbiSplits=true -PAPP_VERSION_CODE=${{ steps.ver.outputs.code }} -PIS_RELEASE_BUILD=true \
+            -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease --build-cache --parallel --max-workers="$WORKERS" -Dorg.gradle.jvmargs="$JVM"; then
+            echo "Gradle দিয়ে Release APK বিল্ড করার সময় টেকনিক্যাল এরর হয়েছে।" > /tmp/error_reason.txt
             exit 1
           fi
 
-      # ── ধাপ ৮: প্যাকেজ নেম ও ভার্সন কোড যাচাই করা ──
-      - name: Verify Package Name & Version Code
-        if: steps.sync.outputs.should_build == 'true'
-        run: |
-          BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
-          APK="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
-          INFO=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt2" dump badging "$APK" | head -n 1)
+          BT="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          INFO=$("$ANDROID_HOME/build-tools/$BT/aapt2" dump badging app/build/outputs/apk/release/app-arm64-v8a-release.apk | head -n 1)
           echo "APK Info: $INFO"
           if ! echo "$INFO" | grep -q "name='com.google.android.apps.youtube.music'"; then
-            echo "APK তৈরি হলেও প্যাকেজ নেম com.google.android.apps.youtube.music হয়নি। পাওয়া গেছে: $INFO" > /tmp/error_reason.txt
-            echo "::error::Package name did NOT change! Got: $INFO"
+            echo "প্যাকেজ নেম বদলায়নি: $INFO" > /tmp/error_reason.txt
             exit 1
           fi
 
-      # ── ধাপ ৯: ৩টি APK আলাদা আলাদা দ্রুত আপলোড করা ──
+      # ── ৫. ৩টি APK আলাদা জিপ Artifact হিসেবে আপলোড ──
       - name: Upload arm64-v8a APK
         if: steps.sync.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: YTM-arm64-v8a-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
-          if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
@@ -423,7 +228,6 @@ jobs:
         with:
           name: YTM-armeabi-v7a-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: app/build/outputs/apk/release/app-armeabi-v7a-release.apk
-          if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
@@ -433,12 +237,11 @@ jobs:
         with:
           name: YTM-universal-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.code }}
           path: app/build/outputs/apk/release/app-universal-release.apk
-          if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-      # ── ধাপ ১০: সম্পূর্ণ বাংলায় AI চেঞ্জলগ (ডাবল বাংলা ব্যাকআপসহ) ও ARM64 APK টেলিগ্রামে পাঠানো ──
-      - name: Generate Bengali AI Changelog & Send ARM64 APK to Telegram
+      # ── ৬. সম্পূর্ণ বাংলায় AI চেঞ্জলগ (স্মার্ট ডিফ সাপোর্টসহ) ও ARM64 APK টেলিগ্রামে পাঠানো ──
+      - name: Send Bengali Changelog & ARM64 APK to Telegram
         if: steps.sync.outputs.should_build == 'true'
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -449,234 +252,102 @@ jobs:
           IS_NEW_VERSION: ${{ steps.sync.outputs.is_new_version }}
           OLD_VERSION: ${{ steps.sync.outputs.old_version }}
         run: |
-          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
-            echo "TG_BOT_TOKEN বা TG_CHAT_ID সেট করা নেই, টেলিগ্রাম আপলোড বাদ দেওয়া হলো।"
-            exit 0
-          fi
-
+          [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ] && exit 0
           python3 - << 'EOF'
           import html, json, os, re, urllib.request, urllib.parse
 
-          ver_name = os.environ["VERSION_NAME"]
-          ver_code = os.environ["VERSION_CODE"]
-          is_new_ver = os.environ.get("IS_NEW_VERSION", "false") == "true"
-          old_ver = os.environ.get("OLD_VERSION", "").strip()
-          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          vname, vcode = os.environ["VERSION_NAME"], os.environ["VERSION_CODE"]
+          is_new, old_v = os.environ.get("IS_NEW_VERSION") == "true", os.environ.get("OLD_VERSION", "").strip()
+          key = os.environ.get("GEMINI_API_KEY", "").strip()
 
-          if is_new_ver and old_ver:
-              title_line = "🌟⭐ <b>নতুন ভার্সন রিলিজ হয়েছে!</b> ⭐🌟\n"
-              ver_line = f"🚀 <b>ভার্সন:</b> <code>v{html.escape(old_ver)}</code> ➡️ <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
+          if is_new and old_v:
+              hdr = f"🌟⭐ <b>নতুন ভার্সন রিলিজ হয়েছে!</b> ⭐🌟\n🚀 <b>ভার্সন:</b> <code>v{html.escape(old_v)}</code> ➡️ <code>v{html.escape(vname)}</code> (<code>{html.escape(vcode)}</code>)\n"
           else:
-              title_line = "🎵 <b>কাস্টম ওয়াইটিএম (PixelMusic) আপডেট</b>\n"
-              ver_line = f"📦 <b>ভার্সন:</b> <code>v{html.escape(ver_name)}</code> (<code>{html.escape(ver_code)}</code>)\n"
-
-          transfer_note = ""
+              hdr = f"🎵 <b>কাস্টম ওয়াইটিএম (PixelMusic) আপডেট</b>\n📦 <b>ভার্সন:</b> <code>v{html.escape(vname)}</code> (<code>{html.escape(vcode)}</code>)\n"
+          hdr += "📱 <b>আর্কিটেকচার:</b> ARM64-v8a\n🆔 <b>প্যাকেজ নেম:</b> <code>com.google.android.apps.youtube.music</code>\n\n"
           if os.path.exists("/tmp/new_upstream_url.txt"):
-              transfer_note = "🔄 <i>নোট: মূল রিপোজিটরি নতুন ঠিকানায় ট্রান্সফার হয়েছে এবং অটোমেটিক আপডেট করা হয়েছে।</i>\n\n"
+              hdr += "🔄 <i>নোট: মূল রিপোজিটরি নতুন ঠিকানায় ট্রান্সফার হয়েছে এবং অটোমেটিক আপডেট করা হয়েছে।</i>\n\n"
 
-          header = (
-              f"{title_line}"
-              f"{ver_line}"
-              f"📱 <b>আর্কিটেকচার:</b> ARM64-v8a\n"
-              f"🆔 <b>প্যাকেজ নেম:</b> <code>com.google.android.apps.youtube.music</code>\n\n"
-              f"{transfer_note}"
-          )
+          lines = [l.strip() for l in open("/tmp/raw_commits.txt", encoding="utf-8") if l.strip()] if os.path.exists("/tmp/raw_commits.txt") else []
+          diff_ctx = open("/tmp/code_diff.txt", encoding="utf-8", errors="ignore").read().strip() if os.path.exists("/tmp/code_diff.txt") else ""
 
-          raw_file = "/tmp/raw_commits.txt"
-          lines = []
-          if os.path.exists(raw_file):
-              with open(raw_file, "r", encoding="utf-8") as f:
-                  lines = [l.strip() for l in f if l.strip()]
-
-          def get_gemini_models(key):
-              preferred = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
-              discovered = []
+          def call_gemini(prompt):
+              if not key: return None
+              models = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
               try:
-                  url = f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-                  with urllib.request.urlopen(url, timeout=15) as resp:
-                      data = json.loads(resp.read().decode("utf-8"))
-                      for m in data.get("models", []):
-                          name = m.get("name", "").replace("models/", "")
-                          methods = m.get("supportedGenerationMethods", [])
-                          low_name = name.lower()
-                          if "generateContent" in methods and "flash" in low_name and not any(x in low_name for x in ["tts", "image", "audio", "embedding"]):
-                              discovered.append(name)
-              except Exception as e:
-                  print(f"Model list fetch note: {e}")
-
-              models = []
-              for m in preferred + sorted(discovered, reverse=True):
-                  if m not in models:
-                      models.append(m)
-              return models
-
-          def clean_ai_html(text):
-              text = re.sub(r'^```[a-zA-Z]*\n?', '', text.strip())
-              text = re.sub(r'\n?```$', '', text).strip()
-              text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
-              return text
-
-          def generate_ai_summary(commits_list):
-              if not api_key:
-                  print("GEMINI_API_KEY পাওয়া যায়নি, অটো-ট্রান্সলেট ব্যাকআপ ব্যবহার করা হচ্ছে।")
-                  return None
-              commits_text = "\n".join(f"- {c}" for c in commits_list)
-              prompt = (
-                  "তুমি একটি অ্যান্ড্রয়েড মিউজিক অ্যাপের (PixelMusic) বাংলা আপডেট নোট লেখক। "
-                  "নিচে ডেভেলপারের ইংরেজি কমিট মেসেজগুলো দেওয়া হলো। এগুলো পড়ে সম্পূর্ণ সহজ, স্বাভাবিক ও সুন্দর বাংলায় "
-                  "একটি গুছানো চেঞ্জলগ (Changelog) তৈরি করো।\n\n"
-                  "কঠোর নিয়মাবলি:\n"
-                  "১. কোনো ইংরেজি বাক্য রাখবে না—সব পয়েন্ট সহজ বাংলায় বুঝিয়ে লিখবে (খুব পরিচিত টেকনিক্যাল শব্দ যেমন ইকুয়ালাইজার, ক্রসফেড, ইউআই বাংলা অক্ষরে লিখতে পারো)।\n"
-                  "২. পরিবর্তনগুলোকে ধরন অনুযায়ী ভাগ করো: ✨ <b>নতুন ফিচার:</b>, 🐛 <b>বাগ ফিক্স:</b>, ⚡ <b>উন্নতি ও আপডেট:</b>। যে বিভাগে কিছু নেই সেটি বাদ দাও।\n"
-                  "৩. প্রতিটি পয়েন্টের শুরুতে • (বুলেট চিহ্ন) দাও।\n"
-                  "৪. শুধু Telegram HTML ট্যাগ (<b>, <i>, <code>) ব্যবহার করো। কখনোই ** বা ## (Markdown) ব্যবহার করবে না।\n"
-                  "৫. কোনো ভূমিকা বা উপসংহার লিখবে না, সরাসরি চেঞ্জলগ শুরু করবে।\n\n"
-                  f"কমিট মেসেজগুলো:\n{commits_text}"
-              )
-
-              payload = json.dumps({
-                  "contents": [{"parts": [{"text": prompt}]}]
-              }).encode("utf-8")
-
-              for model in get_gemini_models(api_key):
-                  url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-                  req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                  with urllib.request.urlopen(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", timeout=15) as r:
+                      for m in json.loads(r.read().decode()).get("models", []):
+                          n = m.get("name", "").replace("models/", "")
+                          if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n.lower() and not any(x in n.lower() for x in ["tts", "image", "audio"]):
+                              if n not in models: models.append(n)
+              except Exception: pass
+              payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+              for m in models:
                   try:
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          data = json.loads(resp.read().decode("utf-8"))
-                          text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                          if text:
-                              print(f"Gemini AI দিয়ে বাংলা চেঞ্জলগ তৈরি হয়েছে (মডেল: {model})")
-                              return clean_ai_html(text)
+                      req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}", data=payload, headers={"Content-Type": "application/json"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          t = json.loads(r.read().decode())["candidates"][0]["content"]["parts"][0]["text"].strip()
+                          t = re.sub(r'^```[a-zA-Z]*\n?|\n?```$', '', t).strip()
+                          return re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', t)
                   except Exception as e:
-                      print(f"Model {model} failed: {e}")
+                      print(f"Model {m} skipped: {e}")
               return None
 
-          def translate_to_bn(text):
+          def tr_bn(txt):
               try:
-                  q = urllib.parse.quote(text)
-                  url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=bn&dt=t&q={q}"
-                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                  with urllib.request.urlopen(req, timeout=10) as resp:
-                      data = json.loads(resp.read().decode("utf-8"))
-                      translated = "".join(part[0] for part in data[0] if part and part[0])
-                      return translated.strip() or text
-              except Exception as e:
-                  print(f"Translate fallback failed: {e}")
-                  return text
+                  url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=bn&dt=t&q={urllib.parse.quote(txt)}"
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10) as r:
+                      return "".join(p[0] for p in json.loads(r.read().decode())[0] if p and p[0]).strip() or txt
+              except Exception: return txt
 
-          def generate_fallback_summary(commits_list):
-              features, fixes, improvements, others = [], [], [], []
-              for msg in commits_list:
-                  clean = re.sub(r'^(feat|fix|perf|refactor|ui|style|chore|docs|build|ci)(\([^)]*\))?:\s*', '', msg, flags=re.I).strip()
-                  bn_text = html.escape(translate_to_bn(clean or msg))
-                  low = msg.lower()
-
-                  if re.match(r'^feat\b', low) or any(k in low for k in ['add ', 'added ', 'support ', 'new ', 'implement']):
-                      features.append(f"• {bn_text}")
-                  elif re.match(r'^fix\b', low) or any(k in low for k in ['fix', 'bug', 'crash', 'resolve', 'issue', 'prevent', 'revert']):
-                      fixes.append(f"• {bn_text}")
-                  elif re.match(r'^(perf|refactor|ui|style)\b', low) or any(k in low for k in ['improve', 'update', 'optimiz', 'ui', 'design', 'faster', 'smooth', 'normalize']):
-                      improvements.append(f"• {bn_text}")
-                  else:
-                      others.append(f"• {bn_text}")
-
-              sections = []
-              if features:
-                  sections.append("✨ <b>নতুন ফিচার:</b>\n" + "\n".join(features))
-              if fixes:
-                  sections.append("🐛 <b>বাগ ফিক্স:</b>\n" + "\n".join(fixes))
-              if improvements:
-                  sections.append("⚡ <b>উন্নতি ও আপডেট:</b>\n" + "\n".join(improvements))
-              if others:
-                  sections.append("🔧 <b>অন্যান্য পরিবর্তন:</b>\n" + "\n".join(others))
-              return "\n\n".join(sections)
-
-          if not lines:
+          if not lines and not diff_ctx:
               body = "📝 <b>পরিবর্তনসমূহ:</b>\n• অ্যাপের কোডে নতুন পরিবর্তন করে বিল্ড তৈরি করা হয়েছে।"
           else:
-              ai_body = generate_ai_summary(lines)
-              body = ai_body if ai_body else generate_fallback_summary(lines)
+              source_data = "সর্বশেষ কমিট মেসেজ:\n" + "\n".join(f"- {c}" for c in lines)
+              if diff_ctx:
+                  source_data += "\n\n(নোট: ডেভেলপার পুরানো কমিট হিস্ট্রি রিসেট করেছেন, তাই নিচে আসল কোড পরিবর্তনের সংক্ষিপ্ত সারসংক্ষেপ দেওয়া হলো—এটি দেখে প্রধান পরিবর্তনগুলো বুঝিয়ে লেখো)\n" + diff_ctx
 
-          full_msg = header + body
-          if len(full_msg) > 3900:
-              full_msg = full_msg[:3850] + "\n\n<i>...এবং আরও কিছু ছোট পরিবর্তন।</i>"
+              prompt = (
+                  "নিচের তথ্য পড়ে একটি অ্যান্ড্রয়েড মিউজিক অ্যাপের (PixelMusic) জন্য সম্পূর্ণ সহজ ও সুন্দর বাংলায় একটি গুছানো চেঞ্জলগ লেখো। "
+                  "কোনো ইংরেজি বাক্য বা ফাইলের নাম/কোডের লাইন লিখবে না—সাধারণ ব্যবহারকারী বুঝতে পারে এমন সহজ বাংলায় লিখবে। "
+                  "বিভাগ: ✨ <b>নতুন ফিচার:</b>, 🐛 <b>বাগ ফিক্স:</b>, ⚡ <b>উন্নতি ও আপডেট:</b> (খালি বিভাগ বাদ দাও)। "
+                  "প্রতিটি পয়েন্টের শুরুতে • দাও। শুধু Telegram HTML ট্যাগ (<b>, <i>, <code>) ব্যবহার করো, Markdown নয়। কোনো ভূমিকা লিখবে না।\n\n"
+                  + source_data
+              )
+              body = call_gemini(prompt)
+              if not body:
+                  body = "📝 <b>পরিবর্তনসমূহ:</b>\n" + "\n".join(f"• {html.escape(tr_bn(re.sub(r'^[a-z]+(\([^)]*\))?:\s*', '', c, flags=re.I) or c))}" for c in lines)
 
-          with open("/tmp/tg_changelog.txt", "w", encoding="utf-8") as f:
-              f.write(full_msg)
+          msg = (hdr + body)[:3850]
+          open("/tmp/tg_msg.txt", "w", encoding="utf-8").write(msg)
           EOF
 
-          MSG_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-            -F "chat_id=${TG_CHAT_ID}" \
-            -F "parse_mode=HTML" \
-            -F "disable_web_page_preview=true" \
-            --form-string "text=$(cat /tmp/tg_changelog.txt)")
-
-          if ! echo "$MSG_RES" | grep -q '"ok":true'; then
-            echo "HTML send failed, retrying as plain text..."
-            PLAIN_TEXT=$(sed 's/<[^>]*>//g' /tmp/tg_changelog.txt)
-            MSG_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              -F "chat_id=${TG_CHAT_ID}" \
-              -F "disable_web_page_preview=true" \
-              --form-string "text=${PLAIN_TEXT}")
+          RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" -F "chat_id=${TG_CHAT_ID}" -F "parse_mode=HTML" -F "disable_web_page_preview=true" --form-string "text=$(cat /tmp/tg_msg.txt)")
+          if ! echo "$RES" | grep -q '"ok":true'; then
+            PLAIN=$(sed 's/<[^>]*>//g' /tmp/tg_msg.txt)
+            RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" -F "chat_id=${TG_CHAT_ID}" -F "disable_web_page_preview=true" --form-string "text=${PLAIN}")
           fi
+          echo "$RES" | grep -q '"ok":true'
 
-          echo "Message Response: $MSG_RES"
-          echo "$MSG_RES" | grep -q '"ok":true'
-
-          APK_SRC="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
           APK_NAME="YTM-v${VERSION_NAME}-arm64-v8a.apk"
-          cp "$APK_SRC" "$APK_NAME"
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "$APK_NAME"
+          CAP=$( [ "$IS_NEW_VERSION" = "true" ] && echo "⭐⬇️ নতুন রিলিজ: YTM v${VERSION_NAME} (ARM64-v8a)" || echo "⬇️ YTM v${VERSION_NAME} (ARM64-v8a রিলিজ)" )
+          DOC=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" -F "chat_id=${TG_CHAT_ID}" -F "document=@${APK_NAME}" -F "caption=${CAP}")
+          echo "$DOC" | grep -q '"ok":true'
 
-          if [ "$IS_NEW_VERSION" = "true" ]; then
-            APK_CAPTION="⭐⬇️ নতুন রিলিজ: YTM v${VERSION_NAME} (ARM64-v8a)"
-          else
-            APK_CAPTION="⬇️ YTM v${VERSION_NAME} (ARM64-v8a রিলিজ)"
-          fi
-
-          DOC_RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
-            -F "chat_id=${TG_CHAT_ID}" \
-            -F "document=@${APK_NAME}" \
-            -F "caption=${APK_CAPTION}")
-
-          echo "APK Upload Response: $DOC_RES"
-          echo "$DOC_RES" | grep -q '"ok":true'
-
-      # ── ধাপ ১১: সফলভাবে আপলোড হয়ে গেলে শেষ কমিট আইডি, ভার্সন ও নতুন URL সেভ রাখা ──
-      - name: Save Last Synced State
+      # ── ৭. শেষ কমিট আইডি, ভার্সন ও নতুন URL সেভ রাখা ──
+      - name: Save Synced State
         if: success() && steps.sync.outputs.should_build == 'true'
         run: |
-          CHANGED=false
+          [ -f /tmp/new_upstream_sha.txt ] && cp /tmp/new_upstream_sha.txt .last_upstream_sha && git add .last_upstream_sha
+          [ -n "${{ steps.sync.outputs.new_version }}" ] && echo "${{ steps.sync.outputs.new_version }}" > .last_version_name && git add .last_version_name
+          [ -f /tmp/new_upstream_url.txt ] && cp /tmp/new_upstream_url.txt .upstream_url && git add .upstream_url
+          git config user.name "GitHub Action"
+          git config user.email "action@github.com"
+          git diff --staged --quiet || (git commit -m "Update synced state [skip ci]" && git push)
 
-          if [ -f /tmp/new_upstream_sha.txt ]; then
-            cp /tmp/new_upstream_sha.txt .last_upstream_sha
-            git add .last_upstream_sha
-            CHANGED=true
-          fi
-
-          if [ -n "${{ steps.sync.outputs.new_version }}" ]; then
-            echo "${{ steps.sync.outputs.new_version }}" > .last_version_name
-            git add .last_version_name
-            CHANGED=true
-          fi
-
-          if [ -f /tmp/new_upstream_url.txt ]; then
-            cp /tmp/new_upstream_url.txt .upstream_url
-            git add .upstream_url
-            CHANGED=true
-          fi
-
-          if [ "$CHANGED" = "true" ]; then
-            git config user.name "GitHub Action"
-            git config user.email "action@github.com"
-            if ! git diff --staged --quiet; then
-              git commit -m "Update last synced state (SHA & Version) [skip ci]"
-              git push
-            fi
-          fi
-
-      # ── ধাপ ১২: কোনো এরর হলে বা রিপোজিটরি প্রাইভেট/ডিলিট হলে Gemini AI দিয়ে বাংলায় সতর্কবার্তা পাঠানো ──
-      - name: Send AI Error Alert to Telegram on Failure
+      # ── ৮. কোনো এরর হলে বা রিপোজিটরি প্রাইভেট হলে বাংলায় AI অ্যালার্ট ──
+      - name: Send AI Error Alert on Failure
         if: failure()
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -684,87 +355,24 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
-            exit 0
-          fi
-
+          [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ] && exit 0
           python3 - << 'EOF'
           import html, json, os, re, urllib.request
-
-          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-          run_url = os.environ.get("RUN_URL", "")
-          raw_err = "অজানা কোনো টেকনিক্যাল কারণে ওয়ার্কফ্লোটি ব্যর্থ হয়েছে।"
-
-          if os.path.exists("/tmp/error_reason.txt"):
-              with open("/tmp/error_reason.txt", "r", encoding="utf-8") as f:
-                  content = f.read().strip()
-                  if content:
-                      raw_err = content
-
-          explanation = f"• {html.escape(raw_err)}"
-
-          if api_key:
-              prompt = (
-                  "একজন ব্যবহারকারীর GitHub Actions অটো-বিল্ড ওয়ার্কফ্লো ব্যর্থ হয়েছে। "
-                  "নিচে এররের বিবরণ দেওয়া হলো। এই এররটি পড়ে সহজ ও পরিষ্কার বাংলায় ৩–৪ লাইনে ব্যাখ্যা করো "
-                  "কী সমস্যা হয়েছে (যেমন: মূল রিপোজিটরি প্রাইভেট/ডিলিট হয়ে গেছে কিনা, বা বিল্ড এরর হয়েছে কিনা) "
-                  "এবং এখন ব্যবহারকারীর কী করা উচিত।\n"
-                  "শুধু সাধারণ টেক্সট বা Telegram HTML (<b>, <i>) ব্যবহার করো, Markdown (** বা ##) নয়।\n\n"
-                  f"এররের বিবরণ: {raw_err}"
-              )
-              payload = json.dumps({
-                  "contents": [{"parts": [{"text": prompt}]}]
-              }).encode("utf-8")
-
-              preferred = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
-              discovered = []
-              try:
-                  with urllib.request.urlopen(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=15) as resp:
-                      for m in json.loads(resp.read().decode("utf-8")).get("models", []):
-                          name = m.get("name", "").replace("models/", "")
-                          if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in name.lower():
-                              discovered.append(name)
-              except Exception:
-                  pass
-
-              models = []
-              for m in preferred + sorted(discovered, reverse=True):
-                  if m not in models:
-                      models.append(m)
-
-              for model in models:
-                  url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-                  req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+          key, url = os.environ.get("GEMINI_API_KEY", "").strip(), os.environ.get("RUN_URL", "")
+          err = open("/tmp/error_reason.txt", encoding="utf-8").read().strip() if os.path.exists("/tmp/error_reason.txt") else "অজানা টেকনিক্যাল কারণে ওয়ার্কফ্লোটি ব্যর্থ হয়েছে।"
+          exp = f"• {html.escape(err)}"
+          if key:
+              payload = json.dumps({"contents": [{"parts": [{"text": f"এই GitHub Actions এররটি সহজ বাংলায় ৩ লাইনে ব্যাখ্যা করো এবং কী করা উচিত বলো (Markdown নয়):\n{err}"}]}]}).encode()
+              for m in ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]:
                   try:
-                      with urllib.request.urlopen(req, timeout=25) as resp:
-                          data = json.loads(resp.read().decode("utf-8"))
-                          text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                          if text:
-                              explanation = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
-                              break
-                  except Exception as e:
-                      print(f"Gemini alert error ({model}): {e}")
-
-          msg = (
-              f"⚠️ <b>কাস্টম ওয়াইটিএম অটো-বিল্ডে সমস্যা হয়েছে!</b>\n\n"
-              f"{explanation}\n\n"
-              f"🔗 <a href=\"{html.escape(run_url)}\">বিস্তারিত লগ দেখুন</a>"
-          )
-
-          with open("/tmp/tg_err.txt", "w", encoding="utf-8") as f:
-              f.write(msg)
+                      req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={key}", data=payload, headers={"Content-Type": "application/json"})
+                      with urllib.request.urlopen(req, timeout=25) as r:
+                          exp = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', json.loads(r.read().decode())["candidates"][0]["content"]["parts"][0]["text"].strip())
+                          break
+                  except Exception: pass
+          open("/tmp/tg_err.txt", "w", encoding="utf-8").write(f"⚠️ <b>কাস্টম ওয়াইটিএম অটো-বিল্ডে সমস্যা হয়েছে!</b>\n\n{exp}\n\n🔗 <a href=\"{html.escape(url)}\">বিস্তারিত লগ দেখুন</a>")
           EOF
-
-          RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-            -F "chat_id=${TG_CHAT_ID}" \
-            -F "parse_mode=HTML" \
-            -F "disable_web_page_preview=true" \
-            --form-string "text=$(cat /tmp/tg_err.txt)")
-
+          RES=$(curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" -F "chat_id=${TG_CHAT_ID}" -F "parse_mode=HTML" -F "disable_web_page_preview=true" --form-string "text=$(cat /tmp/tg_err.txt)")
           if ! echo "$RES" | grep -q '"ok":true'; then
-            PLAIN_ERR=$(sed 's/<[^>]*>//g' /tmp/tg_err.txt)
-            curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              -F "chat_id=${TG_CHAT_ID}" \
-              -F "disable_web_page_preview=true" \
-              --form-string "text=${PLAIN_ERR}"
+            curl -sS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" -F "chat_id=${TG_CHAT_ID}" -F "disable_web_page_preview=true" --form-string "text=$(sed 's/<[^>]*>//g' /tmp/tg_err.txt)"
           fi
