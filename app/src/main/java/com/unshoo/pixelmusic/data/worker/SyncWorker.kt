@@ -146,6 +146,7 @@ constructor(
                     val extractArtistsFromTitle = userPreferencesRepository.extractArtistsFromTitleFlow.first()
                     val groupByAlbumArtist =
                             userPreferencesRepository.groupByAlbumArtistFlow.first()
+                    val groupByAlbumName = userPreferencesRepository.groupByAlbumNameFlow.first()
                     val rescanRequired =
                             userPreferencesRepository.artistSettingsRescanRequiredFlow.first()
                     val directoryRulesVersion =
@@ -289,6 +290,7 @@ constructor(
                                         wordDelimiters = artistWordDelimiters,
                                         extractFromTitle = extractArtistsFromTitle,
                                         groupByAlbumArtist = groupByAlbumArtist,
+                                        groupByAlbumName = groupByAlbumName,
                                         existingArtistMetadata = existingArtistMetadata,
                                         existingAlbums = allExistingAlbums,
                                         existingArtistIdMap = existingArtistIdMap,
@@ -479,6 +481,7 @@ constructor(
             wordDelimiters: List<String> = emptyList(),
             extractFromTitle: Boolean = true,
             groupByAlbumArtist: Boolean,
+            groupByAlbumName: Boolean,
             existingArtistMetadata: Map<Long, Pair<String?, String?>>,
             existingAlbums: List<AlbumEntity>,
             existingArtistIdMap: MutableMap<String, Long>,
@@ -495,9 +498,10 @@ constructor(
         val correctedSongs = ArrayList<SongEntity>(songs.size)
 
         existingAlbums
+            .filter { !groupByAlbumName || it.id >= 0 }
             .sortedBy { it.id }
             .forEach { album ->
-                buildAlbumGroupingKeys(album).forEach { key ->
+                buildAlbumGroupingKeys(album, groupByAlbumName).forEach { key ->
                     albumMap.putIfAbsent(key, album.id)
                 }
             }
@@ -548,7 +552,7 @@ constructor(
             }
 
             // --- Album Logic ---
-            val albumKey = buildAlbumGroupingKey(song)
+            val albumKey = buildAlbumGroupingKey(song, groupByAlbumName)
             val finalAlbumId = albumMap.getOrPut(albumKey) { song.albumId }
 
             // Build serialized artists JSON for efficient loading without JOINs
@@ -1875,6 +1879,13 @@ constructor(
     private suspend fun syncYoutubeData() {
         Log.i(TAG, "Syncing YouTube songs to main database (Unified Mode)...")
         try {
+            youTubeLibrarySyncManager.syncLikedAlbums()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not sync saved YouTube Music albums", e)
+        }
+        try {
             val settings = youtubeDatastoreRepository.settings.first()
             val appDatabase = com.unshoo.pixelmusic.data.database.youtube.AppDatabase.getInstance(applicationContext)
             val isMobile = isMobileNetwork(applicationContext)
@@ -2111,7 +2122,9 @@ constructor(
             // Upsert actual YouTube playlists
             youtubePlaylists.forEach { playlist ->
                 val playlistSongIds = appDatabase.playlistRepository().getOrderedSongIds(playlist.id).map { "youtube_$it" }
-                val targetCoverUri = com.unshoo.pixelmusic.data.remote.youtube.upgradeThumbnailUrlToHighQuality(playlist.coverPath ?: playlist.coverHref)
+                val rawCover = (playlist.coverPath ?: playlist.coverHref).takeIf { it.isNotBlank() }
+                val targetCoverUri = com.unshoo.pixelmusic.data.remote.youtube.upgradeThumbnailUrlToHighQuality(rawCover)
+                    ?.takeIf { it.isNotBlank() }
 
                 // Check if already exists in main database to avoid overwriting user edits or custom playlist attributes
                 val existing = allPlaylists.find { it.id == playlist.id.removePrefix("VL") }
@@ -2124,16 +2137,19 @@ constructor(
                         source = "YOUTUBE"
                     )
                 } else {
+                    val hasUserCover = playlistPreferencesRepository.hasCustomCoverOverride(existing.id)
+                    val desiredCover = if (hasUserCover) existing.coverImageUri else (targetCoverUri ?: existing.coverImageUri)
                     val isUnchanged = existing.name == playlist.title &&
                         existing.songIds == playlistSongIds &&
-                        (existing.coverImageUri == targetCoverUri || targetCoverUri.isNullOrBlank())
+                        existing.coverImageUri == desiredCover
                     if (!isUnchanged) {
                         playlistPreferencesRepository.updatePlaylist(
                             existing.copy(
                                 name = playlist.title,
                                 songIds = playlistSongIds,
-                                coverImageUri = targetCoverUri ?: existing.coverImageUri
-                            )
+                                coverImageUri = desiredCover
+                            ),
+                            isUserCustomization = false
                         )
                     }
                 }

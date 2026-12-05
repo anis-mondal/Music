@@ -154,6 +154,8 @@ import com.unshoo.pixelmusic.data.model.StorageFilter
 import com.unshoo.pixelmusic.presentation.components.MiniPlayerHeight
 import com.unshoo.pixelmusic.presentation.components.SmartImage
 import com.unshoo.pixelmusic.presentation.components.SmartImageListTargetSize
+import com.unshoo.pixelmusic.presentation.components.SmartImageCardTargetSize
+import com.unshoo.pixelmusic.presentation.components.SmartImageIntermediateTargetSize
 import com.unshoo.pixelmusic.presentation.components.resolveMainScreenBottomGradientHeight
 import com.unshoo.pixelmusic.presentation.components.resolveNavBarOccupiedHeight
 import androidx.compose.foundation.layout.WindowInsets
@@ -260,12 +262,14 @@ import androidx.compose.ui.platform.LocalContext
 import android.widget.Toast
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.ui.focus.focusModifier
+import com.unshoo.pixelmusic.data.model.Playlist
 import com.unshoo.pixelmusic.data.model.PlaylistShapeType
 import kotlinx.coroutines.flow.first
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemContentType
 import androidx.paging.LoadState
 import com.unshoo.pixelmusic.presentation.components.ExpressiveScrollBar
+import com.unshoo.pixelmusic.presentation.components.LocalShowScrollbar
 import com.unshoo.pixelmusic.presentation.components.LibrarySortBottomSheet
 import com.unshoo.pixelmusic.presentation.components.subcomps.EnhancedSongListItem
 import com.unshoo.pixelmusic.presentation.utils.itemsUnique
@@ -370,6 +374,7 @@ fun LibraryScreen(
     var showPlaylistBottomSheet by remember { mutableStateOf(false) }
     var playlistSheetSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
     var showSinglePlaylistOptionsSheet by remember { mutableStateOf(false) }
+    var playlistsToDelete by remember { mutableStateOf<List<Playlist>>(emptyList()) }
     var selectedPlaylistForOptions by remember { mutableStateOf<com.unshoo.pixelmusic.data.model.Playlist?>(null) }
     val selectedSongForInfo by playerViewModel.selectedSongForInfo.collectAsStateWithLifecycle()
     val tabTitles by playerViewModel.libraryTabsFlow.collectAsStateWithLifecycle()
@@ -769,7 +774,7 @@ fun LibraryScreen(
     val currentTab = tabTitles.getOrNull(currentTabIndex)?.toLibraryTabIdOrNull() ?: currentTabId
     val currentTabTitle = currentTab.getDisplayTitle()
 
-    val onRefresh: () -> Unit = remember(scope, playerViewModel, currentTab) {
+    val onRefresh: () -> Unit = remember(scope, playerViewModel, libraryViewModel, currentTab) {
         {
             // Bug 12 fix: capture the next generation value as a local val *before*
             // writing it to state. The previous code wrote refreshGeneration + 1 to
@@ -781,6 +786,7 @@ fun LibraryScreen(
             isMinDelayActive = true
             isRefreshing = true
             playerViewModel.refreshLibraryTab(currentTab)
+            if (currentTab == LibraryTabId.ALBUMS) libraryViewModel.refreshAlbumRecommendations()
             scope.launch {
                 kotlinx.coroutines.delay(PULL_REFRESH_MIN_VISIBLE_MS)
                 if (nextGeneration != refreshGeneration) return@launch
@@ -1303,6 +1309,8 @@ fun LibraryScreen(
                             val isFoldersTab = currentTabId == LibraryTabId.FOLDERS
                             val isPlaylistsTab = currentTabId == LibraryTabId.PLAYLISTS
 
+                            val youtubeAlbumSession by libraryViewModel.isYouTubeAlbumSessionActive.collectAsStateWithLifecycle(initialValue = false)
+                            val showAlbumsForYou by libraryViewModel.showAlbumsForYou.collectAsStateWithLifecycle(initialValue = false)
                             LibrarySortBottomSheet(
                                 title = stringResource(R.string.presentation_batch_d_sort_by),
                                 options = sanitizedSortOptions,
@@ -1427,6 +1435,15 @@ fun LibraryScreen(
                                     }
                                 } else null,
                                 extraContent = {
+                                    if (isAlbumTab && youtubeAlbumSession) {
+                                        com.unshoo.pixelmusic.presentation.components.LibrarySheetToggleCard(
+                                            label = "Show Albums for You", checked = showAlbumsForYou,
+                                            boxBackgroundColor = if (showAlbumsForYou) MaterialTheme.colorScheme.tertiary
+                                                else MaterialTheme.colorScheme.surfaceContainerLow,
+                                            boxCornerRadius = if (showAlbumsForYou) 18.dp else 50.dp,
+                                            onCheckedChange = libraryViewModel::setShowAlbumsForYou
+                                        )
+                                    }
                                     if (isPlaylistsTab && playlistUiState.showTelegramCloudPlaylists) {
                                         Text(
                                             text = stringResource(R.string.presentation_batch_d_topics_display),
@@ -1530,6 +1547,8 @@ fun LibraryScreen(
                                     }
                                     LibraryTabId.ALBUMS -> {
                                         val isLoading = playerUiState.isLoadingLibraryCategories && albumsLazyPagingItems.itemCount == 0
+                                        val recommendedAlbums by libraryViewModel.recommendedAlbums
+                                            .collectAsStateWithLifecycle(initialValue = emptyList())
 
                                         val stableOnAlbumClick: (Long) -> Unit = remember(navController) {
                                             { albumId: Long ->
@@ -1541,6 +1560,7 @@ fun LibraryScreen(
                                         }
                                         LibraryAlbumsTab(
                                             albums = albumsLazyPagingItems,
+                                            recommendedAlbums = recommendedAlbums,
                                             isLoading = isLoading,
                                             playerViewModel = playerViewModel,
                                             bottomBarHeight = bottomBarHeightDp,
@@ -2044,7 +2064,7 @@ fun LibraryScreen(
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .clickable {
                                 showSinglePlaylistOptionsSheet = false
-                                playlistViewModel.deletePlaylist(playlist.id)
+                                playlistsToDelete = listOf(playlist)
                             }
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -2083,7 +2103,10 @@ fun LibraryScreen(
             favoriteSongIds = favoriteIds,
             onDismiss = { showMultiSelectionSheet = false },
             onPlayAll = {
-                playerViewModel.playSelectedSongs(selectedSongs)
+                playerViewModel.playSelectedSongs(
+                    selectedSongs,
+                    useLibrarySelection = currentTab == LibraryTabId.SONGS || currentTab == LibraryTabId.LIKED
+                )
                 showMultiSelectionSheet = false
             },
             onAddToQueue = {
@@ -2146,6 +2169,25 @@ fun LibraryScreen(
         )
     }
 
+    if (playlistsToDelete.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { playlistsToDelete = emptyList() },
+            title = { Text(if (playlistsToDelete.size == 1) "Delete playlist?" else "Delete playlists?") },
+            text = {
+                Text(if (playlistsToDelete.any { it.isYouTubeMusicPlaylist }) {
+                    "Owned playlists are permanently deleted from YouTube Music. Other playlists are removed from your YouTube Music library. Storage Sense can recover a local copy."
+                } else "You can recover a local copy from Storage Sense.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    playlistViewModel.deletePlaylistsInBatch(playlistsToDelete.map { it.id })
+                    playlistsToDelete = emptyList()
+                }) { Text(stringResource(R.string.delete_action)) }
+            },
+            dismissButton = { TextButton(onClick = { playlistsToDelete = emptyList() }) { Text("Cancel") } }
+        )
+    }
+
     // Playlist Multi-Selection Bottom Sheet
     if (showPlaylistMultiSelectionSheet && selectedPlaylists.isNotEmpty()) {
         val activity = context as? android.app.Activity
@@ -2156,7 +2198,7 @@ fun LibraryScreen(
                 showPlaylistMultiSelectionSheet = false
             },
             onDeleteAll = {
-                playlistViewModel.deletePlaylistsInBatch(selectedPlaylistIds.toList())
+                playlistsToDelete = selectedPlaylists.toList()
                 showPlaylistMultiSelectionSheet = false
                 playlistMultiSelectionState.clearSelection()
             },
@@ -3595,9 +3637,10 @@ fun LibraryFoldersTab(
                         }
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
+                            val isScrollbarEnabled = LocalShowScrollbar.current
                             LazyColumn(
                                 modifier = Modifier
-                                    .padding(start = 12.dp, end = if (listState.canScrollForward || listState.canScrollBackward) 22.dp else 12.dp)
+                                    .padding(start = 12.dp, end = if (isScrollbarEnabled && (listState.canScrollForward || listState.canScrollBackward)) 22.dp else 12.dp)
                                     .fillMaxSize()
                                     .clip(
                                         RoundedCornerShape(
@@ -3981,10 +4024,7 @@ fun AlbumGridItemRedesigned(
                             model = album.albumArtUriString,
                             contentDescription = stringResource(R.string.cd_album_art_for_title, album.title),
                             contentScale = ContentScale.Crop,
-                            // Reducido el tamaÃ±o para mejorar el rendimiento del scroll, como se sugiere en el informe.
-                            // ContentScale.Crop se encargarÃ¡ de ajustar la imagen al aspect ratio.
-                            targetSize = Size(256, 256),
-                            isThumbnail = true,
+                            targetSize = SmartImageCardTargetSize,
                             crossfadeDurationMillis = 0,
                             modifier = Modifier
                                 .aspectRatio(3f / 2f)
@@ -4030,7 +4070,9 @@ fun AlbumGridItemRedesigned(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(album.artist, style = MaterialTheme.typography.bodySmall, color = onGradientColor.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(formatSongCount(album.songCount), style = MaterialTheme.typography.bodySmall, color = onGradientColor.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (album.songCount > 0) {
+                            Text(formatSongCount(album.songCount), style = MaterialTheme.typography.bodySmall, color = onGradientColor.copy(alpha = 0.7f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
 
@@ -4250,8 +4292,7 @@ fun AlbumListItem(
                             model = album.albumArtUriString,
                             contentDescription = stringResource(R.string.cd_album_art_for_title, album.title),
                             contentScale = ContentScale.Crop,
-                            targetSize = SmartImageListTargetSize,
-                            isThumbnail = true,
+                            targetSize = SmartImageIntermediateTargetSize,
                             crossfadeDurationMillis = 0,
                             modifier = Modifier.fillMaxSize(),
                             onState = { state ->
@@ -4312,13 +4353,15 @@ fun AlbumListItem(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                formatSongCount(album.songCount),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = onGradientColor.copy(alpha = 0.7f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            if (album.songCount > 0) {
+                                Text(
+                                    formatSongCount(album.songCount),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = onGradientColor.copy(alpha = 0.7f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

@@ -312,8 +312,19 @@ fun SearchScreen(
     }
 
     // Search debouncing is centralized in SearchStateHolder.
-    LaunchedEffect(searchQuery, currentFilter, searchSource, isLocalModeSearch) {
+    LaunchedEffect(searchQuery) {
         playerViewModel.performSearch(searchQuery)
+    }
+
+    var lastSearchSourceContext by remember { mutableStateOf(searchSource to isLocalModeSearch) }
+    LaunchedEffect(searchSource, isLocalModeSearch) {
+        val current = searchSource to isLocalModeSearch
+        if (current != lastSearchSourceContext) {
+            lastSearchSourceContext = current
+            if (searchQuery.isNotBlank()) {
+                playerViewModel.performSearch(searchQuery, immediate = true, force = true)
+            }
+        }
     }
 
     // Reset search results list scroll position to top whenever the filter changes
@@ -462,7 +473,7 @@ fun SearchScreen(
                                         selectedMoodGenre = null
                                         isBrowsingAllMoodsAndGenres = false
                                         playerViewModel.updateSearchQuery(query)
-                                        playerViewModel.performSearch(query)
+                                        playerViewModel.performSearch(query, immediate = true)
                                         playerViewModel.onSearchQuerySubmitted(query)
                                         keyboardController?.hide()
                                         focusManager.clearFocus(force = true)
@@ -514,18 +525,24 @@ fun SearchScreen(
                                     )
                                 }
 
-                                if (searchUiState.searchHistory.isNotEmpty() || recentPicks.isNotEmpty()) {
+                                if (recentPicks.isNotEmpty()) {
                                     item(key = "recent_searches_section", contentType = "recent_searches") {
                                         RecentSearchesSection(
                                             picks = recentPicks,
                                             onPickClick = { pick ->
                                                 keyboardController?.hide()
                                                 focusManager.clearFocus(force = true)
-                                                if (pick.type == com.unshoo.pixelmusic.data.preferences.RecentSearchPick.Type.ARTIST) {
-                                                    navController.navigateSafely(Screen.ArtistDetail.createRoute(pick.id))
-                                                } else {
-                                                    val song = pick.toSong()
-                                                    playerViewModel.showAndPlaySong(song, listOf(song), "Recent searches")
+                                                when (pick.type) {
+                                                    com.unshoo.pixelmusic.data.preferences.RecentSearchPick.Type.ARTIST ->
+                                                        navController.navigateSafely(Screen.ArtistDetail.createRoute(pick.id))
+                                                    com.unshoo.pixelmusic.data.preferences.RecentSearchPick.Type.ALBUM ->
+                                                        navController.navigateSafely(Screen.AlbumDetail.createRoute(pick.id))
+                                                    com.unshoo.pixelmusic.data.preferences.RecentSearchPick.Type.PLAYLIST ->
+                                                        navController.navigateSafely(Screen.PlaylistDetail.createRoute(pick.id))
+                                                    com.unshoo.pixelmusic.data.preferences.RecentSearchPick.Type.SONG -> {
+                                                        val song = pick.toSong()
+                                                        playerViewModel.showAndPlaySong(song, listOf(song), "Recent searches")
+                                                    }
                                                 }
                                                 recentPicksScope.launch {
                                                     if (pick.type == com.unshoo.pixelmusic.data.preferences.RecentSearchPick.Type.SONG) {
@@ -543,7 +560,7 @@ fun SearchScreen(
                                                 searchQuery = query
                                                 selectedMoodGenre = null
                                                 playerViewModel.updateSearchQuery(query)
-                                                playerViewModel.performSearch(query)
+                                                playerViewModel.performSearch(query, immediate = true)
                                                 playerViewModel.onSearchQuerySubmitted(query)
                                                 keyboardController?.hide()
                                                 focusManager.clearFocus(force = true)
@@ -779,9 +796,13 @@ fun SearchScreen(
                                             color = MaterialTheme.colorScheme.onSurface
                                         ),
                                         cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
+                                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                            imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                                        ),
                                         keyboardActions = androidx.compose.foundation.text.KeyboardActions(
                                             onSearch = {
                                                 if (searchQuery.isNotBlank()) {
+                                                    playerViewModel.performSearch(searchQuery, immediate = true)
                                                     playerViewModel.onSearchQuerySubmitted(searchQuery)
                                                 }
                                                 focusManager.clearFocus(force = true)
@@ -892,9 +913,9 @@ fun SearchScreen(
                 currentSong?.let { favoriteSongIds.contains(it.id) }
             }
         }.value ?: false
-        val removeFromListTrigger = remember(currentSong) {
+        val removeFromListTrigger = remember(currentSong, playerViewModel) {
             {
-                searchQuery = "$searchQuery "
+                playerViewModel.refreshSearch()
             }
         }
 
@@ -1220,12 +1241,14 @@ fun SearchResultsList(
     val onAlbumPlayClick = remember(playerViewModel, onItemSelected) {
         { album: Album ->
             playerViewModel.playAlbum(album)
+            recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addAlbum(recordPickContext, album) }
             onItemSelected()
         }
     }
 
     val onAlbumOpenClick = remember(navController, onItemSelected) {
         { album: Album ->
+            recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addAlbum(recordPickContext, album) }
             navController.navigateSafelyReplacing(
                 route = Screen.AlbumDetail.createRoute(album.id),
                 patternToPop = Screen.AlbumDetail.route
@@ -1238,6 +1261,7 @@ fun SearchResultsList(
     val onPlaylistPlayClick: (Playlist) -> Unit = remember(playerViewModel, onItemSelected, isShuffleEnabled, coroutineScope) {
         { playlist ->
             val playlistId = playlist.id
+            recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addPlaylist(recordPickContext, playlist) }
             coroutineScope.launch {
                 if (playlistId.startsWith("PL") || playlistId.startsWith("VL") || playlistId.toLongOrNull() == null) {
                     val ytPlaylistResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -1284,6 +1308,7 @@ fun SearchResultsList(
 
     val onPlaylistOpenClick = remember(navController, onItemSelected) {
         { playlist: Playlist ->
+            recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addPlaylist(recordPickContext, playlist) }
             navController.navigateSafely(Screen.PlaylistDetail.createRoute(playlist.id))
             onItemSelected()
         }
@@ -1303,10 +1328,10 @@ fun SearchResultsList(
             val layoutInfo = lazyListState.layoutInfo
             val totalItemsNumber = layoutInfo.totalItemsCount
             val lastVisibleItemIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            totalItemsNumber > 0 && lastVisibleItemIndex >= totalItemsNumber - 5
+            totalItemsNumber.takeIf { it > 0 && lastVisibleItemIndex >= it - 5 }
         }.distinctUntilChanged()
-            .collect { nearEnd ->
-                if (nearEnd) {
+            .collect { nearEndCount ->
+                if (nearEndCount != null) {
                     playerViewModel.loadMoreSearch()
                 }
             }
@@ -1721,8 +1746,18 @@ fun SearchResultPlaylistItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val countLabel = when {
+                    playlist.displaySongCount != null && playlist.displaySongCount > 0 ->
+                        formatSongCount(playlist.displaySongCount)
+                    playlist.songIds.isNotEmpty() ->
+                        formatSongCount(playlist.songIds.size)
+                    playlist.source.equals("YOUTUBE", ignoreCase = true) ->
+                        "Playlist"
+                    else ->
+                        formatSongCount(playlist.displaySongCount ?: 0)
+                }
                 Text(
-                    text = formatSongCount(playlist.songIds.size),
+                    text = countLabel,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

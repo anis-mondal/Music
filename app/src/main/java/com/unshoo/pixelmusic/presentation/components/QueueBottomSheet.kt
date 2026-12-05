@@ -234,7 +234,7 @@ fun QueueBottomSheet(
     isShuffleOn: Boolean,
     onDismiss: () -> Unit,
     onSongInfoClick: (Song) -> Unit,
-    onPlaySong: (Song) -> Unit,
+    onPlaySong: (Int, Song) -> Unit,
     onRemoveSong: (String) -> Unit,
     onReorder: (from: Int, to: Int) -> Unit,
     onToggleRepeat: () -> Unit,
@@ -716,7 +716,7 @@ fun QueueBottomSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(
                                 start = 0.dp,
-                                end = if (displaySongCount > 5) 26.dp else 0.dp,
+                                end = if (LocalShowScrollbar.current && displaySongCount > 5) 26.dp else 0.dp,
                                 bottom = MiniPlayerHeight + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 32.dp
                             )
                         ) {
@@ -766,7 +766,7 @@ fun QueueBottomSheet(
                                                 scaleX = scaleState.value
                                                 scaleY = scaleState.value
                                             },
-                                        onClick = { onPlaySong(song) },
+                                        onClick = { onPlaySong(queueIndex, song) },
                                         song = song,
                                         isCurrentSong = index == currentSongDisplayIndex,
                                         isPlaying = isPlaying,

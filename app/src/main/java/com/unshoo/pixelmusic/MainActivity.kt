@@ -371,7 +371,12 @@ class MainActivity : ComponentActivity() {
                 if (!isBenchmarkMode) {
                     com.unshoo.pixelmusic.data.announcement.AnnouncementCheckWorker.schedule(this@MainActivity)
                     appUpdateScheduler.schedulePeriodicCheck()
-                    appUpdateScheduler.checkOnStartupIfNeeded(lifecycleScope)
+                    // Shows the update sheet on app open when a newer release is available.
+                    appUpdateScheduler.checkOnStartupIfNeeded(lifecycleScope) { release, asset ->
+                        if (_pendingUpdateRelease.value == null) {
+                            _pendingUpdateRelease.value = release to asset
+                        }
+                    }
                 }
             }
 
@@ -489,7 +494,11 @@ class MainActivity : ComponentActivity() {
                             targetAsset = updateAsset,
                             currentVersion = BuildConfig.VERSION_NAME,
                             downloadManager = appUpdateDownloadManager,
-                            onDismissRequest = { _pendingUpdateRelease.value = null }
+                            onDismissRequest = { _pendingUpdateRelease.value = null },
+                            onIgnoreVersion = { version ->
+                                _pendingUpdateRelease.value = null
+                                lifecycleScope.launch { userPreferencesRepository.setIgnoredUpdateVersion(version) }
+                            },
                         )
                     }
                 }
@@ -1067,9 +1076,10 @@ class MainActivity : ComponentActivity() {
             if (birthdaySurpriseViewModel.consumeScheduledShow(today, ignoreShownToday = testDate != null)) {
                 showBirthdaySurprise = true
             }
-            // Announcement published from the website admin page; shown once per user,
-            // after the birthday popup if both are due.
-            birthdaySurpriseViewModel.consumeAnnouncement(today)
+            // New announcements no longer pop up at launch: refreshSiteConfig() above updates the
+            // unread dot on the announcements button, and opening that page marks them read.
+            // A new unread one is also posted as a notification (which badges the app icon).
+            com.unshoo.pixelmusic.data.announcement.AnnouncementCheckWorker.runNow(this@MainActivity)
         }
         val pendingAnnouncement by birthdaySurpriseViewModel.pendingAnnouncement.collectAsStateWithLifecycle()
         val announcementsInboxOpen by birthdaySurpriseViewModel.inboxOpen.collectAsStateWithLifecycle()
@@ -1093,6 +1103,7 @@ class MainActivity : ComponentActivity() {
             key = com.unshoo.pixelmusic.presentation.components.UiEffectPreferenceKeys.NAV_BAR_FROSTED_BLUR,
             default = false
         )
+        val showScrollbar by userPreferencesRepository.showScrollbarFlow.collectAsStateWithLifecycle(initialValue = true)
         val navBarFrostedBlur = !performanceModeEnabled && useBlurEffects && navBarFrostedBlurPreference
         val mainBackdropSource = com.unshoo.pixelmusic.presentation.components.rememberBackdropSource()
 
@@ -1100,7 +1111,8 @@ class MainActivity : ComponentActivity() {
             LocalAppHapticsConfig provides appHapticsConfig,
             LocalHapticFeedback provides scopedHapticFeedback,
             com.unshoo.pixelmusic.presentation.components.LocalBackdropSource provides mainBackdropSource,
-            com.unshoo.pixelmusic.presentation.components.LocalAppWindowLayout provides windowLayout
+            com.unshoo.pixelmusic.presentation.components.LocalAppWindowLayout provides windowLayout,
+            com.unshoo.pixelmusic.presentation.components.LocalShowScrollbar provides showScrollbar
         ) {
             AppSidebarDrawer(
                 drawerState = drawerState,
@@ -1316,7 +1328,7 @@ class MainActivity : ComponentActivity() {
                                 (hasSong || isPreparing) && !isUndoBarVisible
                             }.distinctUntilChanged()
                         }.collectAsStateWithLifecycle(initialValue = false)
-                        val routesWithHiddenMiniPlayer = remember { setOf(Screen.NavBarCrRad.route) }
+                        val routesWithHiddenMiniPlayer = remember { setOf(Screen.NavBarCrRad.route, Screen.Wrapped.route) }
                         val shouldHideMiniPlayer by remember(currentRoute) {
                             derivedStateOf { currentRoute in routesWithHiddenMiniPlayer }
                         }

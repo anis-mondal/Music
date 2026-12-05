@@ -1,7 +1,7 @@
 package com.unshoo.pixelmusic.data.remote.youtube
 
 import android.content.Context
-import android.util.LruCache
+import androidx.collection.LruCache
 import androidx.core.net.toUri
 import com.unshoo.pixelmusic.data.database.youtube.AppDatabase
 import com.unshoo.pixelmusic.data.model.youtube.PlaylistInfo
@@ -19,9 +19,12 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -243,11 +246,17 @@ object YoutubeHelper {
     }
 
     fun getBestThumbnailUrl(thumbnailElement: JsonElement): String {
-        val url =
-            thumbnailElement.jsonObject["musicThumbnailRenderer"]?.jsonObject?.get("thumbnail")?.jsonObject?.get(
-                "thumbnails"
-            )?.jsonArray?.last()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull ?: ""
-        return upgradeThumbnailUrlToHighQuality(url)
+        val obj = thumbnailElement.jsonObject
+        val renderer = obj["musicThumbnailRenderer"]?.jsonObject
+            ?: obj["croppedSquareThumbnailRenderer"]?.jsonObject
+            ?: obj["musicAnimatedThumbnailRenderer"]?.jsonObject?.get("backupRenderer")?.jsonObject
+        val url = renderer?.get("thumbnail")?.jsonObject?.get("thumbnails")
+            ?.jsonArray?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+            ?: obj["musicAnimatedThumbnailRenderer"]?.jsonObject?.get("animatedThumbnail")?.jsonObject
+                ?.get("thumbnails")?.jsonArray?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+            ?: ""
+        val normalized = if (url.startsWith("//")) "https:$url" else url
+        return upgradeThumbnailUrlToHighQuality(normalized)
     }
 
     private fun upgradeThumbnailUrlToHighQuality(url: String): String {
@@ -663,7 +672,13 @@ object YoutubeHelper {
         val preferLowFirst: Boolean,
         /** True when background queue preloads may attempt lossless (HIGH, or AUTO on Wi-Fi / force-high mobile). */
         val allowLosslessPreload: Boolean,
+        /** The user's configured quality before AUTO network adaptation. */
+        val configuredQuality: StreamingAudioQuality = quality,
+        /** Whether connectivity was online when this plan was computed. */
+        val isOnline: Boolean = true,
     )
+
+    private val playerUrlMutexes = ConcurrentHashMap<String, Mutex>()
 
     private suspend fun resolveStreamQualityPlan(context: Context): StreamQualityPlan {
         return try {
@@ -684,6 +699,8 @@ object YoutubeHelper {
                     maxBitrateKbps = StreamingAudioQuality.LOW.maxBitrateKbps,
                     preferLowFirst = true,
                     allowLosslessPreload = false,
+                    configuredQuality = StreamingAudioQuality.LOW,
+                    isOnline = false,
                 )
             }
 
@@ -712,18 +729,24 @@ object YoutubeHelper {
                             maxBitrateKbps = StreamingAudioQuality.LOW.maxBitrateKbps,
                             preferLowFirst = true,
                             allowLosslessPreload = wifiOrForcedHigh,
+                            configuredQuality = targetQuality,
+                            isOnline = true,
                         )
                         StreamingAudioQuality.MEDIUM -> StreamQualityPlan(
                             quality = StreamingAudioQuality.MEDIUM,
                             maxBitrateKbps = 0,
                             preferLowFirst = false,
                             allowLosslessPreload = wifiOrForcedHigh,
+                            configuredQuality = targetQuality,
+                            isOnline = true,
                         )
                         else -> StreamQualityPlan(
                             quality = StreamingAudioQuality.HIGH,
                             maxBitrateKbps = 0,
                             preferLowFirst = false,
                             allowLosslessPreload = wifiOrForcedHigh,
+                            configuredQuality = targetQuality,
+                            isOnline = true,
                         )
                     }
                 }
@@ -732,18 +755,24 @@ object YoutubeHelper {
                     maxBitrateKbps = 0, // no ceiling → highest available
                     preferLowFirst = false,
                     allowLosslessPreload = true,
+                    configuredQuality = targetQuality,
+                    isOnline = true,
                 )
                 StreamingAudioQuality.MEDIUM -> StreamQualityPlan(
                     quality = StreamingAudioQuality.MEDIUM,
                     maxBitrateKbps = 0, // YouTube high (or JioSaavn 320k HQ)
                     preferLowFirst = false,
                     allowLosslessPreload = false,
+                    configuredQuality = targetQuality,
+                    isOnline = true,
                 )
                 StreamingAudioQuality.LOW -> StreamQualityPlan(
                     quality = StreamingAudioQuality.LOW,
                     maxBitrateKbps = StreamingAudioQuality.LOW.maxBitrateKbps,
                     preferLowFirst = true,
                     allowLosslessPreload = false,
+                    configuredQuality = targetQuality,
+                    isOnline = true,
                 )
             }
         } catch (_: Exception) {
@@ -752,6 +781,8 @@ object YoutubeHelper {
                 maxBitrateKbps = 0,
                 preferLowFirst = false,
                 allowLosslessPreload = true,
+                configuredQuality = StreamingAudioQuality.HIGH,
+                isOnline = true,
             )
         }
     }
@@ -807,6 +838,105 @@ object YoutubeHelper {
         val savedSong = getSavedSong(context, videoId)
         resolveOfflineFirst(context, song, savedSong)?.let { return it }
 
+        if (videoId.isBlank()) {
+            return resolveSongPlayerUrlLocked(
+                context = context,
+                song = song,
+                savedSong = savedSong,
+                allowLossless = allowLossless,
+                isNextInQueue = isNextInQueue,
+            )
+        }
+
+        val mutex = playerUrlMutexes.getOrPut(videoId) { Mutex() }
+        return try {
+            mutex.withLock {
+                resolveSongPlayerUrlLocked(
+                    context = context,
+                    song = song,
+                    savedSong = savedSong,
+                    allowLossless = allowLossless,
+                    isNextInQueue = isNextInQueue,
+                )
+            }
+        } finally {
+            if (!mutex.isLocked) {
+                playerUrlMutexes.remove(videoId, mutex)
+            }
+        }
+    }
+
+    /**
+     * Returns true if a cached URI for [videoId] (e.g. from lookahead or fast inline play)
+     * should be re-evaluated so Lossless / JioSaavn can upgrade it for [isNextInQueue].
+     */
+    suspend fun shouldUpgradeCachedStream(
+        context: Context,
+        videoId: String,
+        cachedUrl: String?,
+        isNextInQueue: Boolean,
+        allowLossless: Boolean = true,
+    ): Boolean {
+        if (videoId.isBlank() || cachedUrl.isNullOrBlank()) return false
+        val isCachedLossless = LosslessStreamResolver.isLosslessUri(cachedUrl)
+        val isCachedSaavn = isSaavnUrl(cachedUrl)
+
+        val userPreferencesRepository = EntryPointAccessors.fromApplication(
+            context.applicationContext,
+            YoutubeHelperEntryPoint::class.java
+        ).userPreferencesRepository()
+        val isSaavnEnabled = userPreferencesRepository.enableSaavnStreamingFlow.first()
+        if (!isSaavnEnabled && isCachedSaavn) return true
+
+        val plan = resolveStreamQualityPlan(context)
+        val losslessEnabled = LosslessStreamResolver.isEnabled(context)
+        if (!losslessEnabled && isCachedLossless) return true
+
+        val unifiedSongOverride = if (losslessEnabled) runCatching {
+            LosslessStreamResolver.getUnifiedSongSourceOverride(context, videoId)
+        }.getOrNull() else null
+        val unifiedOrder = runCatching {
+            com.unshoo.pixelmusic.data.addons.AddonManager.readUnifiedOrder(context)
+        }.getOrDefault(emptyList())
+
+        val fallbackPlan = StreamFallbackPlanner.computePlan(
+            StreamFallbackPlanner.FallbackInput(
+                allowLossless = allowLossless,
+                losslessEnabled = losslessEnabled,
+                saavnEnabled = isSaavnEnabled,
+                isNextInQueue = isNextInQueue,
+                effectiveQuality = plan.quality,
+                userConfiguredQuality = plan.configuredQuality,
+                preferLowFirst = plan.preferLowFirst,
+                allowLosslessPreload = plan.allowLosslessPreload,
+                isOnline = plan.isOnline,
+                unifiedSongOverride = unifiedSongOverride,
+                unifiedOrder = unifiedOrder,
+                losslessFailedForTrack = LosslessStreamResolver.isFailedForTrack(videoId),
+                losslessCheckedUnavailable = StreamFallbackPlanner.isLosslessUnavailable(videoId),
+            )
+        )
+        val targetCacheKey = if (plan.maxBitrateKbps > 0) "${videoId}_q${plan.maxBitrateKbps}" else "${videoId}_high"
+        val cachedTier = StreamFallbackPlanner.tierForCacheKey(targetCacheKey)
+            ?: StreamFallbackPlanner.tierForCacheKey("${videoId}_high")
+            ?: StreamFallbackPlanner.tierForCacheKey("${videoId}_low")
+
+        return StreamFallbackPlanner.needsCacheUpgrade(
+            cachedTier = cachedTier,
+            isCachedLossless = isCachedLossless,
+            isCachedSaavn = isCachedSaavn,
+            plan = fallbackPlan,
+        )
+    }
+
+    private suspend fun resolveSongPlayerUrlLocked(
+        context: Context,
+        song: Song,
+        savedSong: Song?,
+        allowLossless: Boolean,
+        isNextInQueue: Boolean,
+    ): String {
+        val videoId = song.youtubeId
         val plan = resolveStreamQualityPlan(context)
         val maxBitrate = plan.maxBitrateKbps
         val preferLowFirst = plan.preferLowFirst
@@ -822,73 +952,89 @@ object YoutubeHelper {
 
         // If Saavn is disabled, proactively evict any stale Saavn URLs so playback never touches Saavn
         if (!isSaavnEnabled) {
-            streamUrlLruCache.get(targetCacheKey)?.let {
-                if (isSaavnUrl(it)) {
-                    streamUrlLruCache.remove(targetCacheKey)
-                    streamMimeTypeLruCache.remove(targetCacheKey)
-                    streamBitrateLruCache.remove(targetCacheKey)
-                }
-            }
-            streamUrlLruCache.get("${videoId}_high")?.let {
-                if (isSaavnUrl(it)) {
-                    streamUrlLruCache.remove("${videoId}_high")
-                    streamMimeTypeLruCache.remove("${videoId}_high")
-                    streamBitrateLruCache.remove("${videoId}_high")
-                }
-            }
-            streamUrlLruCache.get("${videoId}_low")?.let {
-                if (isSaavnUrl(it)) {
-                    streamUrlLruCache.remove("${videoId}_low")
-                    streamMimeTypeLruCache.remove("${videoId}_low")
-                    streamBitrateLruCache.remove("${videoId}_low")
+            listOf(targetCacheKey, "${videoId}_high", "${videoId}_low").distinct().forEach { key ->
+                streamUrlLruCache.get(key)?.let {
+                    if (isSaavnUrl(it)) {
+                        streamUrlLruCache.remove(key)
+                        streamMimeTypeLruCache.remove(key)
+                        streamBitrateLruCache.remove(key)
+                        StreamFallbackPlanner.invalidateTrack(videoId)
+                    }
                 }
             }
         }
 
-        val losslessEnabled = allowLossless && LosslessStreamResolver.isEnabled(context)
-        // ── Cache hit at the quality the user actually wants ───────────────────
-        streamUrlLruCache.get(targetCacheKey)?.let {
-            if ((losslessEnabled || !LosslessStreamResolver.isLosslessUri(it)) &&
-                isUrlAllowed(it, isSaavnEnabled) && isYoutubeUrlValid(it)) {
-                PixelMusicHelper.printd(
-                    "$videoId : INSTANT start from cache ($targetCacheKey, quality=${plan.quality})"
-                )
-                return it
-            }
-        }
-        // HIGH: also accept a valid _high entry under any alias.
-        if (maxBitrate == 0) {
-            streamUrlLruCache.get("${videoId}_high")?.let {
-                if ((losslessEnabled || !LosslessStreamResolver.isLosslessUri(it)) &&
-                    isUrlAllowed(it, isSaavnEnabled) && isYoutubeUrlValid(it)) {
-                    PixelMusicHelper.printd("$videoId : INSTANT start from cached HIGH stream")
-                    return it
-                }
-            }
-        }
-
-        // ── UNIFIED ADDONS & LOSSLESS SOURCES GATE ──
-        val isAutoQuality = plan.quality == StreamingAudioQuality.AUTO
-        val fastPlaybackForAuto = plan.preferLowFirst
-
-        // Unified addons & lossless sources gate
-        val unifiedSongOverride = if (losslessEnabled) runCatching {
+        val losslessMasterEnabled = LosslessStreamResolver.isEnabled(context)
+        val unifiedSongOverride = if (losslessMasterEnabled) runCatching {
             LosslessStreamResolver.getUnifiedSongSourceOverride(context, videoId)
         }.getOrNull() else null
         val unifiedOrder = runCatching {
             com.unshoo.pixelmusic.data.addons.AddonManager.readUnifiedOrder(context)
         }.getOrDefault(emptyList())
-        val youtubeBeforeSaavn = run {
-            val ytIdx = unifiedOrder.indexOf("builtin:YOUTUBE")
-            val saavnIdx = unifiedOrder.indexOf("builtin:JIOSAAVN")
-            ytIdx >= 0 && saavnIdx >= 0 && ytIdx < saavnIdx
+
+        val fallbackPlan = StreamFallbackPlanner.computePlan(
+            StreamFallbackPlanner.FallbackInput(
+                allowLossless = allowLossless,
+                losslessEnabled = losslessMasterEnabled,
+                saavnEnabled = isSaavnEnabled,
+                isNextInQueue = isNextInQueue,
+                effectiveQuality = plan.quality,
+                userConfiguredQuality = plan.configuredQuality,
+                preferLowFirst = preferLowFirst,
+                allowLosslessPreload = plan.allowLosslessPreload,
+                isOnline = plan.isOnline,
+                unifiedSongOverride = unifiedSongOverride,
+                unifiedOrder = unifiedOrder,
+                losslessFailedForTrack = LosslessStreamResolver.isFailedForTrack(videoId),
+                losslessCheckedUnavailable = StreamFallbackPlanner.isLosslessUnavailable(videoId),
+            )
+        )
+
+        var preResolvedFallbackUrl: String? = null
+        var preResolvedFallbackTier: StreamFallbackPlanner.ResolutionTier? = null
+        val losslessCacheAllowed = allowLossless && losslessMasterEnabled
+
+        suspend fun findValidCachedEntry(key: String): Pair<String, StreamFallbackPlanner.ResolutionTier?>? {
+            val cached = streamUrlLruCache.get(key) ?: return null
+            if (!((losslessCacheAllowed || !LosslessStreamResolver.isLosslessUri(cached)) &&
+                    isUrlAllowed(cached, isSaavnEnabled) && isYoutubeUrlValid(cached))) {
+                return null
+            }
+            return cached to StreamFallbackPlanner.tierForCacheKey(key)
         }
 
-        val canTryLossless = losslessEnabled && (
-            unifiedSongOverride != null ||
-                if (isNextInQueue) plan.allowLosslessPreload else !fastPlaybackForAuto
+        val cachedMatch = findValidCachedEntry(targetCacheKey)
+            ?: if (maxBitrate == 0 || isNextInQueue) findValidCachedEntry("${videoId}_high") else null
+
+        if (cachedMatch != null) {
+            val (cachedUrl, cachedTier) = cachedMatch
+            val needsUpgrade = StreamFallbackPlanner.needsCacheUpgrade(
+                cachedTier = cachedTier,
+                isCachedLossless = LosslessStreamResolver.isLosslessUri(cachedUrl),
+                isCachedSaavn = isSaavnUrl(cachedUrl),
+                plan = fallbackPlan,
             )
-        if (canTryLossless && (!LosslessStreamResolver.isFailedForTrack(videoId) || unifiedSongOverride != null)) {
+            if (!needsUpgrade) {
+                PixelMusicHelper.printd(
+                    "$videoId : INSTANT start from cache ($targetCacheKey, quality=${plan.quality}, tier=$cachedTier)"
+                )
+                return cachedUrl
+            }
+            preResolvedFallbackUrl = cachedUrl
+            preResolvedFallbackTier = cachedTier
+        }
+
+        val hasOverride = unifiedSongOverride != null
+        val baseFallbackTier = when {
+            hasOverride -> StreamFallbackPlanner.ResolutionTier.OVERRIDE_PINNED
+            fallbackPlan.tryLossless -> StreamFallbackPlanner.ResolutionTier.LOSSLESS_CHECKED
+            fallbackPlan.trySaavn || (!preferLowFirst && plan.quality != StreamingAudioQuality.LOW) ->
+                StreamFallbackPlanner.ResolutionTier.FALLBACK_ONLY_NO_LOSSLESS
+            else -> StreamFallbackPlanner.ResolutionTier.YOUTUBE_FAST_ONLY
+        }
+
+        var losslessProbed = false
+        if (fallbackPlan.tryLossless) {
             val budgetMs = if (isNextInQueue || unifiedSongOverride != null) {
                 LOSSLESS_PRELOAD_BUDGET_MS
             } else {
@@ -899,7 +1045,7 @@ object YoutubeHelper {
             } else {
                 LOSSLESS_HEDGE_HEAD_START_MS
             }
-            val hedged: String? = kotlinx.coroutines.coroutineScope {
+            val hedged: String? = coroutineScope {
                 val lossless = async {
                     resolveLosslessStreamUrl(
                         context = context,
@@ -907,16 +1053,44 @@ object YoutubeHelper {
                         savedSong = savedSong,
                         cacheKeys = listOf(targetCacheKey, "${videoId}_high"),
                         lowDataMode = false,
+                        onUnavailable = {
+                            StreamFallbackPlanner.markLosslessUnavailable(videoId)
+                        },
                     )
                 }
                 val headStart = withTimeoutOrNull(headStartMs) { lossless.await() }
                 when {
-                    !headStart.isNullOrBlank() -> headStart
-                    lossless.isCompleted -> null // lossless answered "not available": continue inline
+                    !headStart.isNullOrBlank() -> {
+                        StreamFallbackPlanner.recordCacheTier(
+                            listOf(targetCacheKey, "${videoId}_high"),
+                            if (hasOverride) {
+                                StreamFallbackPlanner.ResolutionTier.OVERRIDE_PINNED
+                            } else {
+                                StreamFallbackPlanner.ResolutionTier.LOSSLESS_CHECKED
+                            },
+                        )
+                        headStart
+                    }
+                    lossless.isCompleted -> {
+                        losslessProbed = true
+                        null // lossless answered "not available": continue inline to JioSaavn -> YouTube
+                    }
                     else -> {
                         val fallback = async {
                             runCatching {
-                                getSongPlayerUrl(context, song, allowLocal, allowLossless = false, isNextInQueue = isNextInQueue)
+                                resolveNonLosslessPlayerUrl(
+                                    context = context,
+                                    song = song,
+                                    savedSong = savedSong,
+                                    plan = plan,
+                                    fallbackPlan = fallbackPlan,
+                                    targetCacheKey = targetCacheKey,
+                                    saavnQuality = saavnQuality,
+                                    tierWhenLosslessUnavailable = baseFallbackTier,
+                                    preResolvedFallbackUrl = preResolvedFallbackUrl,
+                                    preResolvedFallbackTier = preResolvedFallbackTier,
+                                    isNextInQueue = isNextInQueue,
+                                )
                             }
                         }
                         val late = withTimeoutOrNull((budgetMs - headStartMs).coerceAtLeast(0L)) {
@@ -924,8 +1098,17 @@ object YoutubeHelper {
                         }
                         if (!late.isNullOrBlank()) {
                             fallback.cancel()
+                            StreamFallbackPlanner.recordCacheTier(
+                                listOf(targetCacheKey, "${videoId}_high"),
+                                if (hasOverride) {
+                                    StreamFallbackPlanner.ResolutionTier.OVERRIDE_PINNED
+                                } else {
+                                    StreamFallbackPlanner.ResolutionTier.LOSSLESS_CHECKED
+                                },
+                            )
                             late
                         } else {
+                            losslessProbed = lossless.isCompleted
                             lossless.cancel()
                             fallback.await().getOrNull()?.takeIf { it.isNotBlank() }
                         }
@@ -935,10 +1118,55 @@ object YoutubeHelper {
             if (!hedged.isNullOrBlank()) return hedged
         }
 
-        // JioSaavn gate: only try if explicitly forced or not in AUTO mode
-        val forceYoutubeOnly = unifiedSongOverride == "builtin:YOUTUBE" || (unifiedSongOverride == null && youtubeBeforeSaavn)
-        val forceSaavn = unifiedSongOverride == "builtin:JIOSAAVN"
-        if (!forceYoutubeOnly && !fastPlaybackForAuto && (forceSaavn || (isSaavnEnabled && plan.quality != StreamingAudioQuality.LOW))) {
+        val effectiveTier = if (losslessProbed || !fallbackPlan.tryLossless) {
+            baseFallbackTier
+        } else {
+            StreamFallbackPlanner.ResolutionTier.FALLBACK_ONLY_NO_LOSSLESS
+        }
+
+        return resolveNonLosslessPlayerUrl(
+            context = context,
+            song = song,
+            savedSong = savedSong,
+            plan = plan,
+            fallbackPlan = fallbackPlan,
+            targetCacheKey = targetCacheKey,
+            saavnQuality = saavnQuality,
+            tierWhenLosslessUnavailable = effectiveTier,
+            preResolvedFallbackUrl = preResolvedFallbackUrl,
+            preResolvedFallbackTier = preResolvedFallbackTier,
+            isNextInQueue = isNextInQueue,
+        )
+    }
+
+    private suspend fun resolveNonLosslessPlayerUrl(
+        context: Context,
+        song: Song,
+        savedSong: Song?,
+        plan: StreamQualityPlan,
+        fallbackPlan: StreamFallbackPlanner.FallbackPlan,
+        targetCacheKey: String,
+        saavnQuality: SaavnAudioQuality,
+        tierWhenLosslessUnavailable: StreamFallbackPlanner.ResolutionTier,
+        preResolvedFallbackUrl: String? = null,
+        preResolvedFallbackTier: StreamFallbackPlanner.ResolutionTier? = null,
+        isNextInQueue: Boolean = false,
+    ): String {
+        val videoId = song.youtubeId
+        val maxBitrate = plan.maxBitrateKbps
+        val preferLowFirst = plan.preferLowFirst
+
+        // Reuse already-warmed JioSaavn URL without extra API calls when appropriate
+        if (!preResolvedFallbackUrl.isNullOrBlank() && isSaavnUrl(preResolvedFallbackUrl) && fallbackPlan.trySaavn) {
+            StreamFallbackPlanner.recordCacheTier(
+                listOf(targetCacheKey, "${videoId}_high"),
+                tierWhenLosslessUnavailable,
+            )
+            return preResolvedFallbackUrl
+        }
+
+        // JioSaavn gate: Lossless -> JioSaavn (if enabled) -> YouTube Music
+        if (fallbackPlan.trySaavn) {
             try {
                 var effectiveTitle = song.title.ifBlank { savedSong?.title.orEmpty() }
                 var effectiveArtist = song.artist.ifBlank { savedSong?.artist.orEmpty() }
@@ -961,7 +1189,8 @@ object YoutubeHelper {
                         .map { it.trim() }
                         .filter { it.isNotBlank() }
 
-                    val saavnResult = withTimeoutOrNull(3000L) {
+                    val saavnBudgetMs = if (isNextInQueue) 3_000L else 1_800L
+                    val saavnResult = withTimeoutOrNull(saavnBudgetMs) {
                         SaavnService.resolveStream(
                             title = effectiveTitle,
                             artists = if (artistsList.isNotEmpty()) artistsList else listOf(effectiveArtist),
@@ -985,6 +1214,10 @@ object YoutubeHelper {
                         streamUrlLruCache.put("${videoId}_high", saavnUrl)
                         streamMimeTypeLruCache.put("${videoId}_high", mimeType)
                         streamBitrateLruCache.put("${videoId}_high", saavnBitrate)
+                        StreamFallbackPlanner.recordCacheTier(
+                            listOf(targetCacheKey, "${videoId}_high"),
+                            tierWhenLosslessUnavailable,
+                        )
 
                         PixelMusicHelper.printd(
                             "$videoId : Playing via JioSaavn HQ stream (${saavnResult.quality}, bitrate=${saavnBitrate})"
@@ -999,6 +1232,20 @@ object YoutubeHelper {
             } catch (saavnEx: Exception) {
                 PixelMusicHelper.printe("$videoId : JioSaavn stream resolve exception: ${saavnEx.message}, falling back to YouTube")
             }
+        }
+
+        // Reuse warmed YouTube URL when only lossless/Saavn upgrade was needed and they returned null
+        if (!preResolvedFallbackUrl.isNullOrBlank() &&
+            !isSaavnUrl(preResolvedFallbackUrl) &&
+            !LosslessStreamResolver.isLosslessUri(preResolvedFallbackUrl) &&
+            (preResolvedFallbackTier != StreamFallbackPlanner.ResolutionTier.YOUTUBE_FAST_ONLY ||
+                plan.quality == StreamingAudioQuality.LOW)
+        ) {
+            StreamFallbackPlanner.recordCacheTier(
+                listOf(targetCacheKey, "${videoId}_high"),
+                tierWhenLosslessUnavailable,
+            )
+            return preResolvedFallbackUrl
         }
 
         // ── Resolve at the selected quality FIRST (no forced low on HIGH) ──────
@@ -1020,8 +1267,6 @@ object YoutubeHelper {
                 "$videoId : ${plan.quality} stream resolve failed (${primary.message}); " +
                     "retrying with fallback quality"
             )
-            // Fallback: if HIGH fails (weak link), try LOW so playback still starts.
-            // If LOW fails, try unrestricted once more.
             try {
                 if (!useLowQuality) {
                     getSongUrlFromYoutube(
@@ -1053,15 +1298,19 @@ object YoutubeHelper {
         mimeType?.let { streamMimeTypeLruCache.put(targetCacheKey, it) }
         bitrate?.let { streamBitrateLruCache.put(targetCacheKey, it) }
 
+        val recordedKeys = mutableListOf(targetCacheKey)
         if (useLowQuality) {
             streamUrlLruCache.put("${videoId}_low", newUri)
             mimeType?.let { streamMimeTypeLruCache.put("${videoId}_low", it) }
             bitrate?.let { streamBitrateLruCache.put("${videoId}_low", it) }
+            recordedKeys += "${videoId}_low"
         } else if (maxBitrate == 0 || maxBitrate >= StreamingAudioQuality.HIGH.maxBitrateKbps) {
             streamUrlLruCache.put("${videoId}_high", newUri)
             mimeType?.let { streamMimeTypeLruCache.put("${videoId}_high", it) }
             bitrate?.let { streamBitrateLruCache.put("${videoId}_high", it) }
+            recordedKeys += "${videoId}_high"
         }
+        StreamFallbackPlanner.recordCacheTier(recordedKeys, tierWhenLosslessUnavailable)
 
         // Trigger background warming for the actual desired target quality if we had to start on LOW first
         if (plan.quality == StreamingAudioQuality.AUTO && preferLowFirst && targetCacheKey == "${videoId}_low") {
@@ -1070,7 +1319,7 @@ object YoutubeHelper {
 
         PixelMusicHelper.printd(
             "$videoId : INSTANT ${plan.quality} stream ready " +
-                "(ceiling=${maxBitrate}kbps lowFirst=$preferLowFirst targetCacheKey=$targetCacheKey bitrate=$bitrate)"
+                "(ceiling=${maxBitrate}kbps lowFirst=$preferLowFirst targetCacheKey=$targetCacheKey bitrate=$bitrate tier=$tierWhenLosslessUnavailable)"
         )
         return newUri
     }
@@ -1249,6 +1498,7 @@ object YoutubeHelper {
         lowDataMode: Boolean,
         fastTimeoutMs: Long? = null,
         forDownload: Boolean = false,
+        onUnavailable: (() -> Unit)? = null,
     ): String? {
         val videoId = song.youtubeId
         return try {
@@ -1281,7 +1531,7 @@ object YoutubeHelper {
             var effectiveDuration = parseDurationToSeconds(song.duration.ifBlank { savedSong?.duration.orEmpty() })
 
             if (effectiveTitle.isBlank() && videoId.isNotBlank()) {
-                val fetched = fetchSongMetadata(videoId)
+                val fetched = withTimeoutOrNull(1_200L) { fetchSongMetadata(videoId) }
                 if (fetched != null) {
                     effectiveTitle = fetched.title
                     effectiveArtist = fetched.artist
@@ -1290,12 +1540,6 @@ object YoutubeHelper {
                 }
             }
             if (effectiveTitle.isBlank()) return null
-            // The real song length is what lets the matcher reject slowed/sped/extended uploads
-            // that share the title and artist (they play back sounding 0.7-0.9x). Queue items
-            // often carry no duration, so look it up instead of resolving without the check.
-            if ((effectiveDuration ?: 0) <= 0 && videoId.isNotBlank()) {
-                effectiveDuration = fetchSongMetadata(videoId)?.duration?.let { parseDurationToSeconds(it) }
-            }
 
             val artistsList = effectiveArtist.split(",", "&", "feat.", "ft.", ";")
                 .map { it.trim() }
@@ -1303,8 +1547,9 @@ object YoutubeHelper {
                 .ifEmpty { listOf(effectiveArtist).filter { it.isNotBlank() } }
 
             val defaultTimeout = if (forDownload) 18_000L else 10_000L
+            var timedOut = true
             val result = withTimeoutOrNull(fastTimeoutMs ?: defaultTimeout) {
-                LosslessStreamResolver.resolve(
+                val resolved = LosslessStreamResolver.resolve(
                     context = context,
                     request = LosslessStreamResolver.Request(
                         mediaId = videoId,
@@ -1316,7 +1561,15 @@ object YoutubeHelper {
                     lowDataMode = lowDataMode,
                     forDownload = forDownload,
                 )
-            } ?: return null
+                timedOut = false
+                resolved
+            }
+            if (result == null) {
+                if (!timedOut && unifiedOverride == null) {
+                    onUnavailable?.invoke()
+                }
+                return null
+            }
 
             // Safety net: a lossless catalog can hand back a slowed / sped-up / extended upload
             // under the original title. Its real length gives it away, so for direct FLAC
@@ -1393,13 +1646,13 @@ object YoutubeHelper {
     }
 
     /** Inline budget for the lossless chain on a user tap (YouTube result is used after this). */
-    const val LOSSLESS_INLINE_BUDGET_MS = 3_000L
-    /** Lossless head start before the parallel YouTube resolve begins (fast answers pay nothing). */
-    private const val LOSSLESS_HEDGE_HEAD_START_MS = 1_200L
-    /** Head start for upcoming queue preloads so YouTube isn't probed unless lossless takes >3s. */
-    private const val LOSSLESS_PRELOAD_HEAD_START_MS = 3_000L
+    const val LOSSLESS_INLINE_BUDGET_MS = 2_500L
+    /** Short lossless head start before overlapping JioSaavn/YouTube fallback (~0ms wait on miss). */
+    private const val LOSSLESS_HEDGE_HEAD_START_MS = 450L
+    /** Head start for upcoming queue preloads before starting fallback in parallel. */
+    private const val LOSSLESS_PRELOAD_HEAD_START_MS = 1_000L
     /** Budget for preloads / explicit per-song overrides, where nobody is waiting on audio yet. */
-    private const val LOSSLESS_PRELOAD_BUDGET_MS = 9_000L
+    private const val LOSSLESS_PRELOAD_BUDGET_MS = 6_000L
 
     /**
      * Drops every cached stream decision. Called when the lossless master switch or the enabled
@@ -1412,6 +1665,7 @@ object YoutubeHelper {
         streamMimeTypeLruCache.evictAll()
         streamBitrateLruCache.evictAll()
         resolvedCandidateUrlCache.clear()
+        StreamFallbackPlanner.invalidateAll()
         com.unshoo.pixelmusic.data.service.player.StreamChoice.clear()
     }
 
@@ -1678,6 +1932,7 @@ object YoutubeHelper {
         }
         val candidatePrefix = "$youtubeId|"
         resolvedCandidateUrlCache.entries.removeIf { it.key.startsWith(candidatePrefix) }
+        StreamFallbackPlanner.invalidateTrack(youtubeId)
         localFilePathCache.remove(youtubeId)
         playbackTrackingCache.remove(youtubeId)
         watchtimeTrackingCache.remove(youtubeId)
@@ -1848,7 +2103,7 @@ object YoutubeHelper {
      *  2. Fallback: the original NewPipe extractor (watch-page scrape), RETRY_COUNT attempts
      *     with linear back-off.
      */
-    private suspend fun getSongUrlFromYoutube(
+    internal suspend fun getSongUrlFromYoutube(
         context: Context,
         song: Song,
         retries: Int = Constants.YoutubeApi.RETRY_COUNT,
@@ -2136,17 +2391,23 @@ object YoutubeHelper {
         }
 
         var authState = YouTube.currentPlaybackAuthState()
-        // Signature timestamp once per resolve (NewPipe caches per videoId) — ArchiveTune parity.
-        val signatureTimestamp = try {
-            NewPipeUtils.getSignatureTimestamp(videoId).getOrNull()
-        } catch (_: Exception) {
-            null
+        // Compute signature timestamp lazily only for clients that actually need cipher handling;
+        // direct-URL native clients (ANDROID_VR, IOS, VISIONOS) skip this step with zero CPU cost.
+        var cachedSigTimestamp: Int? = null
+        var sigTimestampLoaded = false
+        suspend fun signatureTimestampFor(forClient: YouTubeClient): Int? {
+            if (!forClient.useSignatureTimestamp) return null
+            if (!sigTimestampLoaded) {
+                sigTimestampLoaded = true
+                cachedSigTimestamp = runCatching {
+                    NewPipeUtils.getSignatureTimestamp(videoId).getOrNull()
+                }.getOrNull()
+            }
+            return cachedSigTimestamp
         }
 
         // Restored c1f0a41 serial resolution (instant tap-to-play): one client at a time,
-        // ANDROID_VR plain-URL clients first, early exit on first success. Parallel racing
-        // + 2s bounds + 60s global quarantine (d145ebe/3500878) regressed this path — do not
-        // reintroduce without measuring tap-to-audio on weak networks.
+        // direct plain-URL clients first, early exit on first success.
         val clients = buildStreamClientOrder(preferredClient, authState)
         var didRepairAuthAfterBotDetection = false
 
@@ -2156,11 +2417,12 @@ object YoutubeHelper {
                 continue
             }
 
+            val sigTs = signatureTimestampFor(client)
             val response = try {
                 YouTube.player(
                     videoId = videoId,
                     client = client,
-                    signatureTimestamp = signatureTimestamp,
+                    signatureTimestamp = sigTs,
                     authState = authState,
                 ).getOrNull()
             } catch (e: Exception) {
@@ -2186,7 +2448,7 @@ object YoutubeHelper {
                         YouTube.player(
                             videoId = videoId,
                             client = client,
-                            signatureTimestamp = signatureTimestamp,
+                            signatureTimestamp = sigTs,
                             authState = authState,
                         ).getOrNull()
                     } catch (_: Exception) {
@@ -2195,7 +2457,12 @@ object YoutubeHelper {
                     status = retried.playabilityStatus.status
                     streamResponse = retried
                 }
-                if (status != "OK") continue
+                if (status != "OK") {
+                    if (status == "LOGIN_REQUIRED" && !authState.hasPlaybackLoginContext) {
+                        quarantineClient(StreamClientUtils.buildClientKey(client))
+                    }
+                    continue
+                }
             }
 
             val candidates = selectArchiveTuneCandidates(streamResponse, lowQuality, maxBitrateKbps)
@@ -2275,7 +2542,10 @@ object YoutubeHelper {
                 (STREAM_FALLBACK_CLIENTS.filter { it.loginSupported } +
                     STREAM_FALLBACK_CLIENTS.filterNot { it.loginSupported })
             } else {
-                STREAM_FALLBACK_CLIENTS.toList()
+                // When anonymous, exhaust plain-URL native clients (ANDROID_VR, IOS, IPADOS, VISIONOS)
+                // before ciphered/Web clients so no signatureTimestamp or decipher work runs needlessly.
+                STREAM_FALLBACK_CLIENTS.filter { !it.loginRequired && !it.useSignatureTimestamp } +
+                    STREAM_FALLBACK_CLIENTS.filter { !it.loginRequired && it.useSignatureTimestamp }
             }.sortedBy { if (isClientQuarantined(StreamClientUtils.buildClientKey(it))) 1 else 0 }
 
         return buildList {

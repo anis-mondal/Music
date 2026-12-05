@@ -32,6 +32,11 @@ data class SaavnStreamResult(
  * YouTube metadata to enable seamless high-bitrate (up to 320 kbps AAC) streaming.
  */
 object SaavnService {
+    /** A JioSaavn fallback must match the wanted title and an artist at least this closely. */
+    private const val MATCH_THRESHOLD = 0.95
+
+    private val PLAY_COUNT_TEXT = Regex("""^[\d.,]+\s*[KMB]?\s+(plays?|views?|streams?)$""", RegexOption.IGNORE_CASE)
+
 
     private const val TAG = "SaavnService"
     private const val BASE_URL = "https://www.jiosaavn.com/api.php"
@@ -46,9 +51,9 @@ object SaavnService {
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
-            .writeTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
@@ -169,6 +174,7 @@ object SaavnService {
      * Search for songs on JioSaavn directly by a query string.
      */
     suspend fun searchSongs(query: String, limit: Int = 10): Result<List<SaavnSong>> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext Result.success(emptyList())
         runCatching {
             Timber.tag(TAG).d("searchSongs: query=\"$query\"")
             val httpUrl = BASE_URL.toHttpUrl().newBuilder()
@@ -177,31 +183,39 @@ object SaavnService {
                 .addQueryParameter("_marker", "0")
                 .addQueryParameter("api_version", "4")
                 .addQueryParameter("ctx", "android")
-                .addQueryParameter("q", query)
+                .addQueryParameter("q", query.trim())
                 .addQueryParameter("p", "1")
                 .addQueryParameter("n", limit.coerceIn(1, 50).toString())
                 .build()
 
-            val request = Request.Builder()
-                .url(httpUrl)
-                .headers(commonHeaders)
-                .get()
-                .build()
+            var lastException: Exception? = null
+            var responseText: String? = null
+            for (attempt in 0 until 2) {
+                try {
+                    val request = Request.Builder()
+                        .url(httpUrl)
+                        .headers(commonHeaders)
+                        .get()
+                        .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                throw IllegalStateException("Saavn search failed: HTTP ${response.code}")
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("Saavn search failed: HTTP ${response.code}")
+                        }
+                        responseText = response.body?.string().orEmpty()
+                    }
+                    break
+                } catch (e: java.io.IOException) {
+                    lastException = e
+                    if (attempt == 0) kotlinx.coroutines.delay(250L) else throw e
+                }
             }
 
-            val responseText = response.body?.string().orEmpty()
-            val body = json.decodeFromString<RawSearchResponse>(responseText)
+            val text = responseText ?: throw (lastException ?: IllegalStateException("Empty Saavn response"))
+            if (text.isBlank()) return@runCatching emptyList()
+            val body = json.decodeFromString<RawSearchResponse>(text)
             val results = body.results.map { mapRawToSaavnSong(it) }
             Timber.tag(TAG).d("searchSongs: results.size=${results.size}")
-
-            if (results.isEmpty()) {
-                throw NoSuchElementException("No songs found on JioSaavn for: \"$query\"")
-            }
-
             results
         }.onFailure {
             Timber.tag(TAG).e(it, "searchSongs: failed for query=\"$query\"")
@@ -314,7 +328,11 @@ object SaavnService {
 
         val cleanedTitle = cleanTitle(title)
         val artistStr = artists.filter { it.isNotBlank() }.joinToString(" ")
+        // YouTube sometimes hands over its subtitle ("456M plays", "1.2B views") as the album:
+        // that is not an album and only pollutes the search.
         val albumStr = album?.trim().orEmpty()
+            .takeUnless { PLAY_COUNT_TEXT.matches(it) }
+            .orEmpty()
 
         val primaryQuery = if (albumStr.isNotBlank()) {
             "$albumStr $cleanedTitle $artistStr"
@@ -361,10 +379,16 @@ object SaavnService {
                     }
                 }
 
-                // 1. Strict Title match (exact or Jaro-Winkler ratio >= 0.85)
+                // 1. Strict Title match (exact or similarity >= 95%)
                 val titleRatio = TitleMatch.ratio(wantedTitleLower, candTitleClean)
-                val titleMatches = candTitleClean == wantedTitleLower || titleRatio >= 0.85
-                if (!titleMatches) return@firstOrNull false
+                val titleMatches = candTitleClean == wantedTitleLower || titleRatio >= MATCH_THRESHOLD
+                if (!titleMatches) {
+                    Timber.tag(TAG).d(
+                        "resolveStream: Candidate \"${candidate.name}\" rejected: title match %.0f%% < 95%%",
+                        titleRatio * 100
+                    )
+                    return@firstOrNull false
+                }
 
                 // 2. Strict Artist match: require intersection or primary artist match
                 val artistMatches = if (wantedArtistsLower.isEmpty()) {
@@ -376,10 +400,15 @@ object SaavnService {
                     } else {
                         // Check if any primary artist matches with high similarity
                         val candPrimary = candidate.artists.primary.map { it.name.lowercase(Locale.US).trim() }
-                        candPrimary.any { cp -> wantedArtistsLower.any { wa -> TitleMatch.ratio(cp, wa) >= 0.80 } }
+                        candPrimary.any { cp -> wantedArtistsLower.any { wa -> TitleMatch.ratio(cp, wa) >= MATCH_THRESHOLD } }
                     }
                 }
-                if (!artistMatches) return@firstOrNull false
+                if (!artistMatches) {
+                    Timber.tag(TAG).d(
+                        "resolveStream: Candidate \"${candidate.name}\" rejected: no artist matches 95% (wanted=$wantedArtistsLower, cand=$candArtists)"
+                    )
+                    return@firstOrNull false
+                }
 
                 // 3. Strict Duration match: within 5 seconds tolerance if available (down from loose 12s)
                 val candDuration = candidate.duration

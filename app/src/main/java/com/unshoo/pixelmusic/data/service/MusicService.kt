@@ -367,20 +367,34 @@ class MusicService : MediaLibraryService() {
         onTransitionFinished()
     }
 
+    private var observedMusicPlayer: Player? = null
+
+    private fun attachPlayerListenerTo(target: Player) {
+        val previous = observedMusicPlayer
+        if (previous === target) return
+        previous?.removeListener(playerListener)
+        observedMusicPlayer = target
+        target.addListener(playerListener)
+    }
+
     private fun publishMediaSessionPlayer(player: Player, logMessage: String) {
-        val session = mediaSession ?: return
+        val session = mediaSession ?: run {
+            attachPlayerListenerTo(player)
+            return
+        }
         val oldPlayer = session.player
         if (oldPlayer !== player) {
-            oldPlayer.removeListener(playerListener)
             discordPresenceListener?.let { oldPlayer.removeListener(it) }
             session.player = player
-            player.addListener(playerListener)
+            attachPlayerListenerTo(player)
             discordPresenceListener = com.unshoo.pixelmusic.data.discord.DiscordPresence.attach(player)
             AutoQueueManager.updatePlayer(player)
             QueuePreloadManager.updatePlayer(player)
 
             // Explicitly sync the new player's track transition state
             handleMediaItemTransition(player.currentMediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+        } else {
+            attachPlayerListenerTo(player)
         }
 
         Timber.tag("MusicService").d(logMessage)
@@ -541,11 +555,14 @@ class MusicService : MediaLibraryService() {
         engine.resolvedUriCache.evictAll()
         engine.setOnPlayerAboutToBeReleasedListener { oldPlayer ->
             oldPlayer.removeListener(playerListener)
+            if (observedMusicPlayer === oldPlayer) {
+                observedMusicPlayer = null
+            }
         }
         userSelectedVolume = engine.masterPlayer.volume.coerceIn(0f, 1f)
         syncLocalListeningStatsFromPlayer(engine.masterPlayer)
 
-        engine.masterPlayer.addListener(playerListener)
+        attachPlayerListenerTo(engine.masterPlayer)
 
         // Handle player swaps (crossfade) to keep MediaSession in sync
         engine.addPlayerSwapListener(playerSwapListener)
@@ -1205,6 +1222,7 @@ class MusicService : MediaLibraryService() {
             .setPeriodicPositionUpdateEnabled(false)
             .build()
 
+        attachPlayerListenerTo(sessionPlayer)
         discordPresenceListener = com.unshoo.pixelmusic.data.discord.DiscordPresence.attach(sessionPlayer)
 
         mediaSession?.let { session ->
@@ -1774,6 +1792,31 @@ class MusicService : MediaLibraryService() {
     private var streamRecoveryAttempts = 0
     private var lastStreamRecoveryMediaId: String? = null
     private var playbackStartedAtMs = 0L
+    private var consecutiveErrorSkips = 0
+    private val maxConsecutiveErrorSkips = 3
+
+    private fun hasUnresolvableStreamCause(error: Throwable?): Boolean {
+        var cur = error
+        while (cur != null) {
+            if (cur is com.unshoo.pixelmusic.data.service.player.UnresolvableStreamException) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun skipToNextOrPause(player: Player) {
+        if (player.playWhenReady && player.hasNextMediaItem() &&
+            consecutiveErrorSkips < maxConsecutiveErrorSkips
+        ) {
+            consecutiveErrorSkips++
+            player.seekToNextMediaItem()
+            player.prepare()
+            player.play()
+        } else {
+            consecutiveErrorSkips = 0
+            player.pause()
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -1797,9 +1840,9 @@ class MusicService : MediaLibraryService() {
                 master.seekTo(index, position)
                 master.prepare()
             } else {
-                master.pause()
                 mediaSession?.sendError(SessionError(SessionError.ERROR_NOT_SUPPORTED,
                     getString(R.string.playback_no_playable_audio)))
+                skipToNextOrPause(master)
             }
         }
 
@@ -1818,6 +1861,7 @@ class MusicService : MediaLibraryService() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) consecutiveErrorSkips = 0
             val now = android.os.SystemClock.elapsedRealtime()
             if (!isPlaying && playbackStartedAtMs > 0 && now - playbackStartedAtMs >= 30_000L) {
                 lastStreamRecoveryMediaId = null
@@ -1927,10 +1971,6 @@ class MusicService : MediaLibraryService() {
             if (nextIndex != androidx.media3.common.C.INDEX_UNSET) {
                 runCatching { prefetchReplayGain(player.getMediaItemAt(nextIndex)) }
             }
-            val activePlayer = mediaSession?.player ?: engine.masterPlayer
-            if (activePlayer.shuffleModeEnabled && reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                applyCurrentFirstShuffleOrder()
-            }
         }
 
         override fun onPositionDiscontinuity(
@@ -1986,10 +2026,6 @@ class MusicService : MediaLibraryService() {
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
             Timber.tag("MusicService")
                 .d("playerListener.onShuffleModeEnabledChanged: $shuffleModeEnabled")
-            clearLastShuffleTimelineCache()
-            if (shuffleModeEnabled) {
-                applyCurrentFirstShuffleOrder()
-            }
             requestWidgetFullUpdate(force = true)
             mediaSession?.let { refreshMediaSessionUi(it) }
             schedulePlaybackSnapshotPersist()
@@ -2028,11 +2064,23 @@ class MusicService : MediaLibraryService() {
                     return
                 }
             }
+            val httpError = engine.findHttpResponseException(error)
+            val httpStatusCode = httpError?.responseCode
+            val httpFailingUri = httpError?.dataSpec?.uri?.toString()
             val currentUri = currentItem?.localConfiguration?.uri?.toString()
+            val effectiveResolvedUri = httpFailingUri
+                ?: currentUri?.let { engine.peekResolvedPlaybackUri(it) }
+                ?: currentUri
+            fun isLosslessOrMonochromeUri(uriStr: String?): Boolean =
+                uriStr != null && (com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.isLosslessUri(uriStr) ||
+                    uriStr.contains("monochrome.st/track/", ignoreCase = true))
+            fun isMonochromeUri(uriStr: String?): Boolean =
+                uriStr != null && (uriStr.startsWith("monochrome://") ||
+                    uriStr.contains("monochrome.st/track/", ignoreCase = true))
             // Lossless-source streams (Tidal/Qobuz/Deezer CDN links, deezer://, tidal-dash://,
             // flattened Apple files) expire or get evicted; they recover through the same
             // youtube:// re-resolve path, with the resolver's cached decision dropped first.
-            val isLosslessStream = com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.isLosslessUri(currentUri)
+            val isLosslessStream = isLosslessOrMonochromeUri(currentUri) || isLosslessOrMonochromeUri(effectiveResolvedUri)
             val isYoutube = currentUri?.startsWith("youtube://") == true ||
                 currentUri?.contains("googlevideo.com") == true ||
                 currentUri?.contains("saavncdn.com") == true ||
@@ -2052,22 +2100,25 @@ class MusicService : MediaLibraryService() {
             lastStreamRecoveryMediaId = mediaId
 
             // Invalidate any stale resolved stream so the next attempt re-fetches a fresh URL.
-            if (!currentUri.isNullOrBlank()) {
-                engine.invalidateResolvedUri(currentUri)
+            if (!currentUri.isNullOrBlank() || !httpFailingUri.isNullOrBlank()) {
+                if (!currentUri.isNullOrBlank()) engine.invalidateResolvedUri(currentUri)
                 val youtubeVideoId: String? = when {
-                    currentUri.startsWith("youtube://") -> currentUri.removePrefix("youtube://")
-                    currentUri.contains("googlevideo.com") || currentUri.contains("saavncdn.com") || currentUri.contains("jiosaavn.com") || isLosslessStream -> {
-                        val id = engine.youtubeIdOf(currentItem)
+                    currentUri?.startsWith("youtube://") == true -> currentUri.removePrefix("youtube://")
+                    currentUri?.contains("googlevideo.com") == true ||
+                        currentUri?.contains("saavncdn.com") == true ||
+                        currentUri?.contains("jiosaavn.com") == true ||
+                        isLosslessStream -> {
+                        val id = currentItem?.let { engine.youtubeIdOf(it) }
                         id?.also { engine.invalidateResolvedUri("youtube://$it") }
                     }
-                    else -> null
+                    else -> currentItem?.let { engine.youtubeIdOf(it) }
                 }
-                val isMonochrome = currentUri.startsWith("monochrome://") ||
-                    currentUri.contains("monochrome.st/track/") ||
+                val isMonochrome = isMonochromeUri(currentUri) ||
+                    isMonochromeUri(effectiveResolvedUri) ||
                     currentItem?.mediaId?.startsWith("monochrome_") == true
                 val monoTrackId = if (isMonochrome) {
-                    currentItem?.mediaId?.removePrefix("monochrome_")
-                        ?: currentUri.removePrefix("monochrome://").substringAfterLast("/")
+                    currentItem?.mediaId?.takeIf { it.startsWith("monochrome_") }?.removePrefix("monochrome_")
+                        ?: currentUri?.takeIf { it.startsWith("monochrome://") }?.removePrefix("monochrome://")?.substringAfterLast("/")
                 } else null
                 if (monoTrackId != null) {
                     com.unshoo.pixelmusic.data.service.player.StreamChoice.forget("monochrome_$monoTrackId")
@@ -2075,18 +2126,27 @@ class MusicService : MediaLibraryService() {
                     com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.clearResolved(monoTrackId)
                     engine.invalidateResolvedUri("monochrome://$monoTrackId")
                 }
+                if (httpError != null && engine.isRefusedHttpCode(httpError.responseCode)) {
+                    engine.recordRefusedStreamFailure(
+                        failingUrl = httpFailingUri ?: effectiveResolvedUri.orEmpty(),
+                        responseCode = httpError.responseCode,
+                        videoId = youtubeVideoId,
+                    )
+                }
                 if (youtubeVideoId != null) {
                     com.unshoo.pixelmusic.data.service.player.StreamChoice.forget(youtubeVideoId)
                     // Always purge failing stream cache immediately so retry resolves a fresh working stream
                     com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.invalidateStreamCache(youtubeVideoId)
                     if (isLosslessStream) {
+                        val reasonSuffix = httpStatusCode?.let { " HTTP $it" }.orEmpty()
                         // Exclude ONLY the failing addon/source first so retry steps down the unified chain before falling back to YouTube
                         com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.markCurrentSourceFailedForTrack(
-                            youtubeVideoId,
-                            "Playback error ${error.errorCodeName}",
+                            mediaId = youtubeVideoId,
+                            reason = "Playback error ${error.errorCodeName}$reasonSuffix",
+                            failingUri = effectiveResolvedUri,
                         )
                     }
-                    if (effectiveAttempt >= 1) {
+                    if (effectiveAttempt >= 1 && !isLosslessStream) {
                         serviceScope.launch {
                             try {
                                 com.unshoo.pixelmusic.utils.potoken.BotGuardTokenGenerator.invalidatePlayerToken(youtubeVideoId)
@@ -2114,18 +2174,25 @@ class MusicService : MediaLibraryService() {
                         val isMidTrack = position > 3_000L
                         val maxAttempts = if (isMidTrack) 6 else 3
 
+                        if (!isMidTrack && hasUnresolvableStreamCause(error) && player.playWhenReady && player.hasNextMediaItem()) {
+                            Timber.tag(TAG).w("Stream unavailable for %s; skipping to next track", mediaId)
+                            withContext(Dispatchers.Main.immediate) {
+                                streamRecoveryAttempts = 0
+                                lastStreamRecoveryMediaId = null
+                                skipToNextOrPause(player)
+                            }
+                            return@launch
+                        }
+
                         if (streamRecoveryAttempts >= maxAttempts) {
                             Timber.tag(TAG).w("Stream recovery exhausted for %s (midTrack=%b); handling gracefully", mediaId, isMidTrack)
                             withContext(Dispatchers.Main.immediate) {
                                 streamRecoveryAttempts = 0
                                 lastStreamRecoveryMediaId = null
-                                if (player.playWhenReady && !isMidTrack && player.hasNextMediaItem()) {
-                                    // Only skip if track failed to start from position 0
-                                    player.seekToNextMediaItem()
-                                    player.prepare()
-                                    player.play()
+                                if (!isMidTrack) {
+                                    skipToNextOrPause(player)
                                 } else {
-                                    // Mid-track: Keep player at current position, do not discard user's song
+                                    // Mid-track: keep player at current position instead of discarding the song
                                     player.pause()
                                 }
                             }
@@ -2134,11 +2201,13 @@ class MusicService : MediaLibraryService() {
 
                         val rawItem = currentItem ?: return@launch
                         val rawUriString = rawItem.localConfiguration?.uri?.toString().orEmpty()
+                        val failedUriForSource = effectiveResolvedUri ?: rawUriString
                         // BUGFIX: also handle bare 11-char mediaIds for googlevideo remap
-                        val rawIsLossless = com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.isLosslessUri(rawUriString)
+                        val rawIsLossless = isLosslessStream || isLosslessOrMonochromeUri(rawUriString)
                         // BUGFIX: JioSaavn links were re-fed unchanged; their 2h freshness mark made
                         // preResolveForPlayback() treat the failing URL as fresh -> recovery loop.
-                        val rawIsSaavn = rawUriString.contains("saavncdn.com") || rawUriString.contains("jiosaavn.com")
+                        val rawIsSaavn = rawUriString.contains("saavncdn.com") || rawUriString.contains("jiosaavn.com") ||
+                            failedUriForSource.contains("saavncdn.com") || failedUriForSource.contains("jiosaavn.com")
                         val rawNeedsSourceReset = rawUriString.contains("googlevideo.com") || rawIsLossless || rawIsSaavn
                         val ytVideoId = rawItem.mediaId
                             .takeIf { it.startsWith("youtube_") }
@@ -2147,24 +2216,23 @@ class MusicService : MediaLibraryService() {
                                 rawNeedsSourceReset && it.length == 11 && !it.all(Char::isDigit)
                             }
 
-                        if (!ytVideoId.isNullOrBlank()) {
+                        if (!ytVideoId.isNullOrBlank() && !isLosslessStream && !rawIsSaavn) {
                             com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.markStreamStalledOrThrottled(ytVideoId)
                         }
 
-                        val isMonochrome = rawUriString.startsWith("monochrome://") ||
-                            rawUriString.contains("monochrome.st/track/") ||
+                        val isMonochrome = isMonochromeUri(rawUriString) ||
+                            isMonochromeUri(failedUriForSource) ||
                             rawItem.mediaId.startsWith("monochrome_")
                         val monoTrackId = if (isMonochrome) {
-                            rawItem.mediaId.removePrefix("monochrome_")
-                                .takeIf { it.isNotBlank() }
-                                ?: rawUriString.removePrefix("monochrome://").substringAfterLast("/").takeIf { it.isNotBlank() }
+                            rawItem.mediaId.takeIf { it.startsWith("monochrome_") }?.removePrefix("monochrome_")
+                                ?: rawUriString.takeIf { it.startsWith("monochrome://") }?.removePrefix("monochrome://")?.substringAfterLast("/")
                         } else null
 
                         val item = if (
                             (rawNeedsSourceReset || isMonochrome) && !ytVideoId.isNullOrBlank()
                         ) {
                             if (rawIsSaavn) {
-                                com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.markUriFresh(rawUriString, 0L)
+                                com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.markUriFresh(failedUriForSource, 0L)
                             }
                             rawItem.buildUpon()
                                 .setUri(android.net.Uri.parse("youtube://$ytVideoId"))
@@ -2174,6 +2242,7 @@ class MusicService : MediaLibraryService() {
                         } else if (isMonochrome && !monoTrackId.isNullOrBlank()) {
                             rawItem.buildUpon()
                                 .setUri(android.net.Uri.parse("monochrome://$monoTrackId"))
+                                .setMimeType(null)
                                 .build()
                         } else {
                             rawItem
@@ -2202,10 +2271,8 @@ class MusicService : MediaLibraryService() {
                                     Timber.tag(TAG).w("Recovery exhausted after $streamRecoveryAttempts attempts (midTrack=%b); handling gracefully", isMidTrack)
                                     streamRecoveryAttempts = 0
                                     lastStreamRecoveryMediaId = null
-                                    if (player.playWhenReady && !isMidTrack && player.hasNextMediaItem()) {
-                                        player.seekToNextMediaItem()
-                                        player.prepare()
-                                        player.play()
+                                    if (!isMidTrack) {
+                                        skipToNextOrPause(player)
                                     } else {
                                         player.pause()
                                     }
@@ -2639,6 +2706,8 @@ class MusicService : MediaLibraryService() {
         engine.removeTransitionFinishedListener(transitionFinishedListener)
         discordPresenceListener?.let { mediaSession?.player?.removeListener(it) }
         discordPresenceListener = null
+        observedMusicPlayer?.removeListener(playerListener)
+        observedMusicPlayer = null
         mediaSession?.player?.removeListener(playerListener)
         engine.masterPlayer.removeListener(playerListener)
 
@@ -2887,6 +2956,8 @@ class MusicService : MediaLibraryService() {
                     albumTitle = metadata.albumTitle?.toString(),
                     artworkUri = cleanArt,
                     durationMs = durationMs,
+                    unshuffledIndex = MediaItemBuilder.unshuffledIndex(mediaItem),
+                    manuallyQueued = MediaItemBuilder.isManuallyQueued(mediaItem),
                 )
             )
         }
@@ -3014,14 +3085,7 @@ class MusicService : MediaLibraryService() {
             return
         }
 
-        val resolvedIndex = when {
-            !snapshot.currentMediaId.isNullOrBlank() -> {
-                restoredItems.indexOfFirst { it.mediaId == snapshot.currentMediaId }
-                    .takeIf { it >= 0 } ?: (if (snapshot.currentIndex in restoredItems.indices) snapshot.currentIndex else 0)
-            }
-            snapshot.currentIndex in restoredItems.indices -> snapshot.currentIndex
-            else -> 0
-        }
+        val resolvedIndex = snapshot.resolveCurrentIndex(restoredItems.map { it.mediaId })
 
         // Preserve entire queue history across cold restore
         val preparedItems = restoredItems.toMutableList()
@@ -3057,7 +3121,7 @@ class MusicService : MediaLibraryService() {
                     snapshot.currentPositionMs.coerceAtLeast(0L)
                 )
                 player.repeatMode = safeRepeatMode
-                player.shuffleModeEnabled = false
+                player.shuffleModeEnabled = snapshot.shuffleEnabled
                 isManualShuffleEnabled = snapshot.shuffleEnabled
                 // Paused restore: do NOT call player.prepare()!
                 // setMediaItems() alone creates the timeline and populates currentMediaItem.
@@ -3175,11 +3239,14 @@ class MusicService : MediaLibraryService() {
         }
         metadataBuilder.setExtras(extras)
 
-        return MediaItem.Builder()
+        var item = MediaItem.Builder()
             .setMediaId(snapshotItem.mediaId)
             .setUri(MediaItemBuilder.playbackUri(uriStr))
             .setMediaMetadata(metadataBuilder.build())
             .build()
+        snapshotItem.unshuffledIndex?.let { item = MediaItemBuilder.withUnshuffledIndex(item, it) }
+        if (snapshotItem.manuallyQueued) item = MediaItemBuilder.asManuallyQueued(item)
+        return item
     }
 
     private fun getOpenAppPendingIntent(): PendingIntent {
@@ -3973,11 +4040,25 @@ class MusicService : MediaLibraryService() {
         }
     }
 
+    private var shuffleCommandJob: kotlinx.coroutines.Job? = null
+
     private fun updateManualShuffleState(
         session: MediaSession,
         enabled: Boolean,
         broadcast: Boolean
     ) {
+        shuffleCommandJob?.cancel()
+        if (broadcast && castPlayback?.active != true && enabled != engine.masterPlayer.shuffleModeEnabled) {
+            shuffleCommandJob = serviceScope.launch {
+                engine.reorderUpcomingForShuffle(enabled)
+                publishManualShuffleState(session, enabled, broadcast = true)
+            }
+        } else {
+            publishManualShuffleState(session, enabled, broadcast)
+        }
+    }
+
+    private fun publishManualShuffleState(session: MediaSession, enabled: Boolean, broadcast: Boolean) {
         val changed = isManualShuffleEnabled != enabled
         isManualShuffleEnabled = enabled
         session.player.shuffleModeEnabled = enabled
@@ -3999,38 +4080,7 @@ class MusicService : MediaLibraryService() {
         }
         refreshMediaSessionUi(session)
         requestWidgetFullUpdate(force = true)
-    }
-
-    private var isApplyingShuffleOrder = false
-    private var lastShuffleTimelineSize = -1
-    private var lastShuffleFirstItemId: String? = null
-    private var lastShuffleMediaItemIds: List<String>? = null
-
-    private fun clearLastShuffleTimelineCache() {
-        lastShuffleTimelineSize = -1
-        lastShuffleFirstItemId = null
-        lastShuffleMediaItemIds = null
-    }
-
-    private fun getMediaItemIds(player: Player): List<String> {
-        val count = player.mediaItemCount
-        return List(count) { idx -> player.getMediaItemAt(idx).mediaId }
-    }
-
-    private fun applyCurrentFirstShuffleOrder() {
-        if (isApplyingShuffleOrder) return
-        val player = mediaSession?.player ?: engine.masterPlayer
-        val count = player.mediaItemCount
-        if (count <= 1) return
-
-        isApplyingShuffleOrder = true
-        try {
-            (player as? androidx.media3.exoplayer.ExoPlayer)?.setShuffleOrder(
-                androidx.media3.exoplayer.source.ShuffleOrder.UnshuffledShuffleOrder(count)
-            )
-        } finally {
-            isApplyingShuffleOrder = false
-        }
+        schedulePlaybackSnapshotPersist()
     }
 
     private fun setCurrentSongFavoriteState(
