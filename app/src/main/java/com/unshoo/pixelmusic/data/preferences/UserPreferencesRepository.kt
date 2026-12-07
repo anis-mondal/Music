@@ -85,6 +85,13 @@ const val MAX_NAV_BAR_CORNER_RADIUS = 60
 internal fun sanitizeNavBarCornerRadius(radius: Int): Int =
         radius.coerceIn(MIN_NAV_BAR_CORNER_RADIUS, MAX_NAV_BAR_CORNER_RADIUS)
 
+const val MIN_SEEKER_ANIMATION_DURATION_MS = 150
+const val MAX_SEEKER_ANIMATION_DURATION_MS = 1200
+const val DEFAULT_SEEKER_ANIMATION_DURATION_MS = 400
+
+internal fun sanitizeSeekerAnimationDurationMs(durationMs: Int): Int =
+    durationMs.coerceIn(MIN_SEEKER_ANIMATION_DURATION_MS, MAX_SEEKER_ANIMATION_DURATION_MS)
+
 /**
  * Album art quality settings for developer options.
  * Controls maximum resolution for album artwork in player view.
@@ -215,8 +222,16 @@ constructor(
         "tidalLastProbeTrack",
         "qobuzVerifiedInstances",
         "qobuzVerifiedTokens",
-        "qobuzLastProbeTrack"
+        "qobuzLastProbeTrack",
+        // Secrets: backup files are plain JSON that users share and store anywhere, so personal
+        // tokens and passwords stay on the device (restore also leaves the current ones alone).
+        "listenbrainz_token",
+        "proxy_password"
     )
+
+    /** AI provider keys are stored as "<provider>_api_key"; they are never written to backups. */
+    private fun isBackupExcludedKey(name: String): Boolean =
+        name in backupExcludedKeyNames || name.endsWith("_api_key")
 
     private object PreferencesKeys {
         val ADVANCED_PERFORMANCE_DIAGNOSTICS_ENABLED =
@@ -280,6 +295,8 @@ constructor(
         val FOLDER_BACK_GESTURE_NAVIGATION = booleanPreferencesKey("folder_back_gesture_navigation")
         val USE_SMOOTH_CORNERS = booleanPreferencesKey("use_smooth_corners")
         val SHOW_SCROLLBAR = booleanPreferencesKey("show_scrollbar")
+        val SEEKER_ANIMATION_ENABLED = booleanPreferencesKey("seeker_animation_enabled")
+        val SEEKER_ANIMATION_DURATION_MS = intPreferencesKey("seeker_animation_duration_ms")
         val HIGH_REFRESH_RATE_ENABLED = booleanPreferencesKey("high_refresh_rate_enabled")
         val KEEP_PLAYING_IN_BACKGROUND = booleanPreferencesKey("keep_playing_in_background")
         val IS_CROSSFADE_ENABLED = booleanPreferencesKey("is_crossfade_enabled")
@@ -433,12 +450,21 @@ constructor(
         val PREFER_TELEGRAM_ALTERNATIVE = booleanPreferencesKey("prefer_telegram_alternative")
         val TELEGRAM_USE_ONLINE_ALBUM_ART = booleanPreferencesKey("telegram_use_online_album_art")
         val USE_DEVICE_LIBRARY_MATCHES = booleanPreferencesKey("use_device_library_matches")
-        val LASTFM_SESSION = stringPreferencesKey("lastfm_session")
-        val LASTFM_USERNAME = stringPreferencesKey("lastfm_username")
-        val LASTFM_API_KEY = stringPreferencesKey("lastfm_api_key_v1")
-        val LASTFM_API_SECRET = stringPreferencesKey("lastfm_api_secret_v1")
-        val LASTFM_SCROBBLING_ENABLED = booleanPreferencesKey("lastfm_scrobbling_enabled")
-        val LASTFM_USE_NOW_PLAYING = booleanPreferencesKey("lastfm_use_now_playing")
+        val LISTENBRAINZ_TOKEN = stringPreferencesKey("listenbrainz_token")
+        val LISTENBRAINZ_USERNAME = stringPreferencesKey("listenbrainz_username")
+        val LISTENBRAINZ_SCROBBLING_ENABLED = booleanPreferencesKey("listenbrainz_scrobbling_enabled")
+        val LISTENBRAINZ_USE_NOW_PLAYING = booleanPreferencesKey("listenbrainz_use_now_playing")
+        /** Last.fm keys from before the move to ListenBrainz, removed on start-up. */
+        val LEGACY_LASTFM_KEYS = listOf(
+            stringPreferencesKey("lastfm_session"),
+            stringPreferencesKey("lastfm_username"),
+            stringPreferencesKey("lastfm_api_key_v1"),
+            stringPreferencesKey("lastfm_api_secret_v1"),
+            booleanPreferencesKey("lastfm_scrobbling_enabled"),
+            booleanPreferencesKey("lastfm_use_now_playing"),
+            booleanPreferencesKey("lastfm_smart_mix_enabled"),
+            booleanPreferencesKey("explore_lastfm_enabled"),
+        )
         val SCROBBLE_DELAY_PERCENT = androidx.datastore.preferences.core.floatPreferencesKey("scrobble_delay_percent")
         val SCROBBLE_MIN_SONG_DURATION = intPreferencesKey("scrobble_min_song_duration")
         val SCROBBLE_DELAY_SECONDS = intPreferencesKey("scrobble_delay_seconds")
@@ -446,8 +472,8 @@ constructor(
         val YOUTUBE_PLAYLIST_UPLOAD_SYNC_ENABLED = booleanPreferencesKey("youtube_playlist_upload_sync_enabled")
         val SHOW_SMART_MIX_PLAYLISTS = booleanPreferencesKey("show_smart_mix_playlists")
         val ARTIST_LIBRARY_FILTER = stringPreferencesKey("artist_library_filter")
-        val LASTFM_SMART_MIX_ENABLED = booleanPreferencesKey("lastfm_smart_mix_enabled")
-        val EXPLORE_LASTFM_ENABLED = booleanPreferencesKey("explore_lastfm_enabled")
+        val LISTENBRAINZ_SMART_MIX_ENABLED = booleanPreferencesKey("listenbrainz_smart_mix_enabled")
+        val EXPLORE_LISTENBRAINZ_ENABLED = booleanPreferencesKey("explore_listenbrainz_enabled")
         val FILTER_COVER_AND_LOFI = booleanPreferencesKey("filter_cover_and_lofi")
         val FILTER_KEYWORDS = stringPreferencesKey("filter_keywords")
         val DOWNLOAD_AUDIO_QUALITY = stringPreferencesKey("download_audio_quality")
@@ -488,6 +514,7 @@ constructor(
         val SMART_STORAGE_MIN_FILE_SIZE_MB = intPreferencesKey("smart_storage_min_file_size_mb")
         val SMART_STORAGE_NEVER_SUGGEST_FAVORITES = booleanPreferencesKey("smart_storage_never_suggest_favorites")
         val SMART_STORAGE_IGNORE_RECENT_DAYS = intPreferencesKey("smart_storage_ignore_recent_days")
+        val SMART_STORAGE_TRASH_RETENTION_DAYS = intPreferencesKey("smart_storage_trash_retention_days")
     }
 
     val useBlurEffectsFlow: Flow<Boolean> =
@@ -2301,6 +2328,33 @@ constructor(
         }
     }
 
+    val seekerAnimationEnabledFlow: Flow<Boolean> = dataStore.data
+        .map { preferences ->
+            preferences[PreferencesKeys.SEEKER_ANIMATION_ENABLED] ?: false
+        }
+        .distinctUntilChanged()
+
+    suspend fun setSeekerAnimationEnabled(enabled: Boolean) {
+        dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SEEKER_ANIMATION_ENABLED] = enabled
+        }
+    }
+
+    val seekerAnimationDurationMsFlow: Flow<Int> = dataStore.data
+        .map { preferences ->
+            sanitizeSeekerAnimationDurationMs(
+                preferences[PreferencesKeys.SEEKER_ANIMATION_DURATION_MS] ?: DEFAULT_SEEKER_ANIMATION_DURATION_MS
+            )
+        }
+        .distinctUntilChanged()
+
+    suspend fun setSeekerAnimationDurationMs(durationMs: Int) {
+        dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SEEKER_ANIMATION_DURATION_MS] =
+                sanitizeSeekerAnimationDurationMs(durationMs)
+        }
+    }
+
     val defaultHighRefreshRate: Boolean
         get() = !com.unshoo.pixelmusic.utils.DevicePerformanceUtils.isLowEndDevice(context)
 
@@ -2416,7 +2470,7 @@ constructor(
         if (keyNames.isEmpty()) return
         dataStore.edit { preferences ->
             preferences.asMap().keys
-                .filter { key -> key.name in keyNames && key.name !in backupExcludedKeyNames }
+                .filter { key -> key.name in keyNames && !isBackupExcludedKey(key.name) }
                 .forEach { key ->
                     @Suppress("UNCHECKED_CAST")
                     preferences.remove(key as Preferences.Key<Any>)
@@ -2425,10 +2479,9 @@ constructor(
     }
 
     suspend fun clearPreferencesExceptKeys(excludedKeyNames: Set<String>) {
-        val protectedKeyNames = excludedKeyNames + backupExcludedKeyNames
         dataStore.edit { preferences ->
             preferences.asMap().keys
-                .filterNot { key -> key.name in protectedKeyNames }
+                .filterNot { key -> key.name in excludedKeyNames || isBackupExcludedKey(key.name) }
                 .forEach { key ->
                     @Suppress("UNCHECKED_CAST")
                     preferences.remove(key as Preferences.Key<Any>)
@@ -2440,7 +2493,7 @@ constructor(
         val snapshot = dataStore.data.first().asMap()
         return snapshot.mapNotNull { (key, value) ->
             val keyName = key.name
-            if (keyName in backupExcludedKeyNames) {
+            if (isBackupExcludedKey(keyName)) {
                 return@mapNotNull null
             }
             when (value) {
@@ -2494,7 +2547,7 @@ constructor(
         dataStore.edit { preferences ->
             if (clearExisting) {
                 preferences.asMap().keys
-                    .filterNot { key -> key.name in backupExcludedKeyNames }
+                    .filterNot { key -> isBackupExcludedKey(key.name) }
                     .forEach { key ->
                         @Suppress("UNCHECKED_CAST")
                         preferences.remove(key as Preferences.Key<Any>)
@@ -2502,7 +2555,7 @@ constructor(
             }
 
             entries.forEach { entry ->
-                if (entry.key in backupExcludedKeyNames) {
+                if (isBackupExcludedKey(entry.key)) {
                     return@forEach
                 }
                 when (entry.type) {
@@ -2792,95 +2845,74 @@ constructor(
         }
     }
 
-    val lastfmSessionFlow: Flow<String> =
+    val listenBrainzTokenFlow: Flow<String> =
         dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_SESSION] ?: ""
+            preferences[PreferencesKeys.LISTENBRAINZ_TOKEN] ?: ""
         }.distinctUntilChanged()
 
-    suspend fun setLastfmSession(session: String) {
+    val listenBrainzUsernameFlow: Flow<String> =
+        dataStore.data.map { preferences ->
+            preferences[PreferencesKeys.LISTENBRAINZ_USERNAME] ?: ""
+        }.distinctUntilChanged()
+
+    /** Saves (or, with blank values, removes) the linked ListenBrainz account. */
+    suspend fun setListenBrainzAccount(token: String, username: String) {
         dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_SESSION] = session
+            preferences[PreferencesKeys.LISTENBRAINZ_TOKEN] = token
+            preferences[PreferencesKeys.LISTENBRAINZ_USERNAME] = username
         }
     }
 
-    val lastfmUsernameFlow: Flow<String> =
+    val listenBrainzScrobblingEnabledFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_USERNAME] ?: ""
+            preferences[PreferencesKeys.LISTENBRAINZ_SCROBBLING_ENABLED] ?: false
         }.distinctUntilChanged()
 
-    suspend fun setLastfmUsername(username: String) {
+    suspend fun setListenBrainzScrobblingEnabled(enabled: Boolean) {
         dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_USERNAME] = username
+            preferences[PreferencesKeys.LISTENBRAINZ_SCROBBLING_ENABLED] = enabled
         }
     }
 
-    val lastfmApiKeyFlow: Flow<String> =
+    val listenBrainzUseNowPlayingFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_API_KEY] ?: ""
+            preferences[PreferencesKeys.LISTENBRAINZ_USE_NOW_PLAYING] ?: false
         }.distinctUntilChanged()
 
-    suspend fun setLastfmApiKey(apiKey: String) {
+    suspend fun setListenBrainzUseNowPlaying(enabled: Boolean) {
         dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_API_KEY] = apiKey
+            preferences[PreferencesKeys.LISTENBRAINZ_USE_NOW_PLAYING] = enabled
         }
     }
 
-    val lastfmApiSecretFlow: Flow<String> =
+    val listenBrainzSmartMixEnabledFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_API_SECRET] ?: ""
+            preferences[PreferencesKeys.LISTENBRAINZ_SMART_MIX_ENABLED] ?: true
         }.distinctUntilChanged()
 
-    suspend fun setLastfmApiSecret(apiSecret: String) {
+    suspend fun setListenBrainzSmartMixEnabled(enabled: Boolean) {
         dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_API_SECRET] = apiSecret
+            preferences[PreferencesKeys.LISTENBRAINZ_SMART_MIX_ENABLED] = enabled
         }
     }
 
-    val lastfmScrobblingEnabledFlow: Flow<Boolean> =
+    val exploreListenBrainzEnabledFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_SCROBBLING_ENABLED] ?: false
+            preferences[PreferencesKeys.EXPLORE_LISTENBRAINZ_ENABLED] ?: true
         }.distinctUntilChanged()
 
-    suspend fun setLastfmScrobblingEnabled(enabled: Boolean) {
+    suspend fun setExploreListenBrainzEnabled(enabled: Boolean) {
         dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_SCROBBLING_ENABLED] = enabled
+            preferences[PreferencesKeys.EXPLORE_LISTENBRAINZ_ENABLED] = enabled
         }
     }
 
-    val lastfmUseNowPlayingFlow: Flow<Boolean> =
-        dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_USE_NOW_PLAYING] ?: false
-        }.distinctUntilChanged()
-
-    suspend fun setLastfmUseNowPlaying(enabled: Boolean) {
+    /** Removes the Last.fm session and keys left from older versions. */
+    suspend fun clearLegacyLastfmData() {
         dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_USE_NOW_PLAYING] = enabled
+            PreferencesKeys.LEGACY_LASTFM_KEYS.forEach { preferences.remove(it) }
         }
     }
-
-    val lastfmSmartMixEnabledFlow: Flow<Boolean> =
-        dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.LASTFM_SMART_MIX_ENABLED] ?: true
-        }.distinctUntilChanged()
-
-    suspend fun setLastfmSmartMixEnabled(enabled: Boolean) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LASTFM_SMART_MIX_ENABLED] = enabled
-        }
-    }
-
-    val exploreLastfmEnabledFlow: Flow<Boolean> =
-        dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.EXPLORE_LASTFM_ENABLED] ?: true
-        }.distinctUntilChanged()
-
-    suspend fun setExploreLastfmEnabled(enabled: Boolean) {
-        dataStore.edit { preferences ->
-            preferences[PreferencesKeys.EXPLORE_LASTFM_ENABLED] = enabled
-        }
-    }
-
-    suspend fun setExploreLastFmEnabled(enabled: Boolean) = setExploreLastfmEnabled(enabled)
 
     val filterCoverAndLofiFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
@@ -2982,7 +3014,7 @@ constructor(
 
     val scrobbleDelaySecondsFlow: Flow<Int> =
         dataStore.data.map { preferences ->
-            preferences[PreferencesKeys.SCROBBLE_DELAY_SECONDS] ?: 180
+            preferences[PreferencesKeys.SCROBBLE_DELAY_SECONDS] ?: 240
         }.distinctUntilChanged()
 
     suspend fun setScrobbleDelaySeconds(seconds: Int) {
@@ -3294,6 +3326,18 @@ constructor(
     suspend fun setSmartStorageIgnoreRecentDays(days: Int) {
         dataStore.edit { preferences ->
             preferences[PreferencesKeys.SMART_STORAGE_IGNORE_RECENT_DAYS] = days
+        }
+    }
+
+    /** How long Smart Storage trash stays recoverable before it is deleted for good. */
+    val smartStorageTrashRetentionDaysFlow: Flow<Int> =
+        dataStore.data.map { preferences ->
+            preferences[PreferencesKeys.SMART_STORAGE_TRASH_RETENTION_DAYS] ?: 30
+        }.distinctUntilChanged()
+
+    suspend fun setSmartStorageTrashRetentionDays(days: Int) {
+        dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SMART_STORAGE_TRASH_RETENTION_DAYS] = days
         }
     }
 

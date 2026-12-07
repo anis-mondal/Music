@@ -15,6 +15,9 @@ import android.provider.MediaStore
 import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,6 +84,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
@@ -172,7 +176,7 @@ private fun WrappedData.cardTypes(): List<WrappedCardType> = WrappedCardType.ent
 }
 
 @Composable
-private fun cardTitle(type: WrappedCardType): String = stringResource(
+internal fun cardTitle(type: WrappedCardType): String = stringResource(
     when (type) {
         WrappedCardType.TOP_ARTIST -> R.string.wrapped_card_my_top_artist
         WrappedCardType.TOP_SONG -> R.string.wrapped_card_my_top_song
@@ -196,11 +200,17 @@ internal fun WrappedShareOverlay(
     val types = remember(data) { data.cardTypes() }
     val pager = rememberPagerState(initialPage = types.indexOf(initialCard).coerceAtLeast(0)) { types.size }
     val layers = remember { mutableStateMapOf<Int, GraphicsLayer>() }
-    // Every card gets a random look; the shuffle button picks another one.
+    // Every card opens on its first look (the pass card); the chips or the shuffle button change it.
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val styles = remember(types) {
         mutableStateMapOf<WrappedCardType, ShareStyle>().apply {
-            types.forEach { put(it, it.stylesAvailable().random()) }
+            types.forEach { put(it, it.stylesAvailable(isDark).first()) }
         }
+    }
+    // A style the current theme does not offer (Stack after a switch to dark) falls back.
+    fun styleOf(type: WrappedCardType): ShareStyle {
+        val available = type.stylesAvailable(isDark)
+        return styles[type]?.takeIf { it in available } ?: available.first()
     }
     var busy by remember { mutableStateOf(false) }
     val savedMsg = stringResource(R.string.wrapped_saved_image)
@@ -253,8 +263,8 @@ internal fun WrappedShareOverlay(
             )
             FilledTonalIconButton(onClick = {
                 val type = types[pager.currentPage]
-                val options = type.stylesAvailable().filter { it != styles[type] }
-                styles[type] = options.random()
+                val options = type.stylesAvailable(isDark).filter { it != styleOf(type) }
+                if (options.isNotEmpty()) styles[type] = options.random()
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             }) {
                 Icon(Icons.Rounded.Shuffle, contentDescription = stringResource(R.string.wrapped_shuffle_style))
@@ -268,7 +278,7 @@ internal fun WrappedShareOverlay(
         }
         HorizontalPager(
             state = pager,
-            contentPadding = PaddingValues(horizontal = 40.dp),
+            contentPadding = PaddingValues(horizontal = 32.dp),
             pageSpacing = 16.dp,
             modifier = Modifier
                 .weight(1f)
@@ -280,11 +290,37 @@ internal fun WrappedShareOverlay(
                 ShareCanvas(
                     data = data,
                     type = types[page],
-                    style = styles[types[page]] ?: ShareStyle.AURA,
-                    modifier = Modifier.drawWithContent {
+                    style = styleOf(types[page]),
+                    // Rounded only on screen: the recorded picture stays full bleed.
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(28.dp))
+                        .drawWithContent {
                         layer.record { this@drawWithContent.drawContent() }
                         drawLayer(layer)
                     },
+                )
+            }
+        }
+
+        val currentType = types[pager.currentPage]
+        Row(
+            modifier = Modifier
+                .padding(top = 12.dp)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            currentType.stylesAvailable(isDark).forEach { style ->
+                FilterChip(
+                    selected = styleOf(currentType) == style,
+                    onClick = {
+                        if (styleOf(currentType) != style) {
+                            styles[currentType] = style
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    },
+                    label = { Text(stringResource(style.labelRes())) },
+                    shape = CircleShape,
                 )
             }
         }
@@ -336,6 +372,14 @@ internal fun WrappedShareOverlay(
             }
         }
     }
+}
+
+@StringRes
+private fun ShareStyle.labelRes(): Int = when (this) {
+    ShareStyle.PASS -> R.string.wrapped_style_pass
+    ShareStyle.AURA -> R.string.wrapped_style_aura
+    ShareStyle.STACK -> R.string.wrapped_style_stack
+    ShareStyle.SPOTLIGHT -> R.string.wrapped_style_spotlight
 }
 
 private fun saveBitmap(context: Context, bitmap: Bitmap, name: String): Boolean = runCatching {

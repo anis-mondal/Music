@@ -11,6 +11,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
@@ -81,6 +82,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.runtime.key
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import kotlinx.coroutines.launch
@@ -117,11 +120,13 @@ import com.unshoo.pixelmusic.presentation.components.SmartImageCompactListTarget
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
-private val QuickPicksPillHeight = 56.dp
+// Pill sizes match Home's Recently Played pills.
+private val QuickPicksPillHeight = 58.dp
 private val QuickPicksPillSpacing = 8.dp
 private const val QuickPicksPillsPerColumn = 3
 private const val QuickPicksLimit = 48
-private val QuickPicksPillArtSize = 36.dp
+private const val QuickPicksListLimit = 24
+private val QuickPicksPillArtSize = 38.dp
 private val QuickPicksWidthSteps = listOf(148.dp, 166.dp, 184.dp, 202.dp, 220.dp)
 
 private data class QuickPicksPillCell(val song: Song, val width: Dp)
@@ -219,11 +224,51 @@ fun QuickPicksSection(
             }
         }
         
-        if (displayMode == QuickPicksDisplayMode.M3_MULTI_BROWSE || displayMode == QuickPicksDisplayMode.M3_HERO) {
+        if (displayMode == QuickPicksDisplayMode.M3_MULTI_BROWSE) {
+            // Multi-browse: the Most listened song cards (artwork fading into its own colour),
+            // with the artist instead of a play count and no rank badge. The playing song shows
+            // an equalizer in the corner.
+            val limitSongs = remember(songs) { songs.take(20) }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(
+                    count = limitSongs.size,
+                    key = { limitSongs[it].id },
+                    contentType = { "quick_pick_artwork_card" }
+                ) { index ->
+                    val song = limitSongs[index]
+                    ArtworkFadeCard(
+                        title = song.title,
+                        subtitle = song.displayArtist,
+                        imageModel = song.albumArtUriString,
+                        onClick = { onSongClick(song) },
+                        topStart = {
+                            if (song.id == activePlayingSongId) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(12.dp)
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    EqualizerAnimation(
+                                        modifier = Modifier.size(width = 18.dp, height = 16.dp),
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        } else if (displayMode == QuickPicksDisplayMode.M3_HERO) {
             val limitSongs = remember(songs) { songs.take(20) }
             QuickPicksM3Carousel(
                 songs = limitSongs,
-                style = if (displayMode == QuickPicksDisplayMode.M3_MULTI_BROWSE) QuickPicksM3CarouselStyle.MULTI_BROWSE else QuickPicksM3CarouselStyle.HERO,
+                style = QuickPicksM3CarouselStyle.HERO,
                 activePlayingSongId = activePlayingSongId,
                 onSongClick = onSongClick,
                 onPlayNext = handlePlayNext,
@@ -232,40 +277,46 @@ fun QuickPicksSection(
                 cardSize = cardSize,
             )
         } else if (displayMode == QuickPicksDisplayMode.CARD) {
+            // Square Carousel: artwork cards in their own colour, swiped like Uncontained
+            // (the next card peeks in and shrinks towards the edge).
             val limitSongs = remember(songs) { songs.take(20) }
-            val carouselState = rememberCarouselState { limitSongs.size }
-            val animationScope = rememberCoroutineScope()
-            val flingBehavior = CarouselDefaults.singleAdvanceFlingBehavior(
-                state = carouselState,
-                snapAnimationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessLow
-                )
-            )
-
-            HorizontalCenteredHeroCarousel(
-                state = carouselState,
-                maxItemWidth = cardSize,
-                itemSpacing = 8.dp,
-                flingBehavior = flingBehavior,
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(cardSize)
-            ) { page ->
-                val song = limitSongs[page]
-                CenteredHeroCard(
-                    song = song,
-                    isPlaying = song.id == activePlayingSongId,
-                    loadArtImmediately = page < 3,
-                    onClick = {
-                        animationScope.launch { carouselState.animateScrollToItem(page) }
-                        onSongClick(song)
-                    },
-                    onPlayNext = handlePlayNext,
-                    onAddToQueue = handleAddToQueue,
-                    onDownload = handleDownload
-                )
+            val lazyListState = rememberLazyListState()
+            LazyRow(
+                state = lazyListState,
+                contentPadding = PaddingValues(start = 16.dp, end = 64.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(
+                    count = limitSongs.size,
+                    key = { limitSongs[it].id },
+                    contentType = { "quick_pick_square_card" }
+                ) { index ->
+                    val song = limitSongs[index]
+                    SquareQuickPickCard(
+                        song = song,
+                        artSize = cardSize - 16.dp,
+                        isPlaying = song.id == activePlayingSongId,
+                        onClick = { onSongClick(song) },
+                        modifier = Modifier.graphicsLayer {
+                            val layoutInfo = lazyListState.layoutInfo
+                            val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.key == song.id }
+                            if (itemInfo != null) {
+                                val viewportWidth = layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset
+                                val itemCenter = itemInfo.offset + itemInfo.size / 2f
+                                val fraction = (itemCenter / viewportWidth.toFloat()).coerceIn(0f, 1f)
+                                val scale = if (fraction > 0.6f) 1f - (fraction - 0.6f) * 0.3f else 1f
+                                scaleX = scale
+                                scaleY = scale
+                                alpha = 0.7f + 0.3f * scale
+                            } else {
+                                scaleX = 0.88f
+                                scaleY = 0.88f
+                                alpha = 0.7f
+                            }
+                        }
+                    )
+                }
             }
         } else if (displayMode == QuickPicksDisplayMode.CARD_CLASSIC) {
             val limitSongs = remember(songs) { songs.take(20) }
@@ -431,12 +482,12 @@ fun QuickPicksSection(
                     val song = limitSongs[uncontainedIndex]
                     Column(
                         modifier = Modifier
-                            .width(cardSize)
+                            .width(UncontainedCardSize)
                             .clickable { onSongClick(song) }
                     ) {
                         Card(
                             modifier = Modifier
-                                .size(cardSize)
+                                .size(UncontainedCardSize)
                                 .graphicsLayer {
                                     val layoutInfo = lazyListState.layoutInfo
                                     val visibleItems = layoutInfo.visibleItemsInfo
@@ -524,31 +575,35 @@ fun QuickPicksSection(
                 }
             }
         } else {
-            LazyRow(
+            // Same look as Recently Played: three staggered rows, each pill as wide as its
+            // text needs and coloured from its own artwork, scrolled together.
+            val rows = remember(visible) { buildQuickPickRows(visible.take(QuickPicksListLimit)) }
+            val maxRowWidth = remember(rows) { rows.maxOfOrNull { it.contentWidth } ?: 0.dp }
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(sectionHeight),
-                horizontalArrangement = Arrangement.spacedBy(QuickPicksPillSpacing),
-                contentPadding = PaddingValues(horizontal = 8.dp)
+                    .height(sectionHeight)
+                    .horizontalScroll(rememberScrollState())
             ) {
-                items(
-                    items = columns,
-                    key = { it.id },
-                    contentType = { "quick_picks_column" }
-                ) { col ->
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(QuickPicksPillSpacing)
-                    ) {
-                        col.songs.forEachIndexed { rowIdx, song ->
-                            val absoluteIndex = col.colIndex * QuickPicksPillsPerColumn + rowIdx
-                            val loadArtImmediately = absoluteIndex < 3
-                            QuickPickPill(
-                                song = song,
-                                width = col.width,
-                                isPlaying = song.id == activePlayingSongId,
-                                loadArtImmediately = loadArtImmediately,
-                                onClick = { onSongClick(song) }
-                            )
+                Column(
+                    modifier = Modifier
+                        .width(maxRowWidth + 16.dp)
+                        .padding(horizontal = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(QuickPicksPillSpacing)
+                ) {
+                    rows.forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(QuickPicksPillSpacing)) {
+                            row.pills.forEach { cell ->
+                                key(cell.song.id) {
+                                    QuickPickPill(
+                                        song = cell.song,
+                                        width = cell.width,
+                                        isPlaying = cell.song.id == activePlayingSongId,
+                                        themeStateHolder = playerViewModel.themeStateHolder,
+                                        onClick = { onSongClick(cell.song) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -556,6 +611,99 @@ fun QuickPicksSection(
         }
     }
 }
+
+/**
+ * Square Carousel card: the artwork inset in a card coloured from it, a ⋮ on the
+ * artwork, then the title, artist and a round play button.
+ */
+@Composable
+private fun SquareQuickPickCard(
+    song: Song,
+    artSize: Dp,
+    isPlaying: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = com.unshoo.pixelmusic.ui.theme.LocalPixelMusicDarkTheme.current
+    // Soft Material tonal colours from the artwork's hue: a muted container and a pastel
+    // play button (tone ~80 in dark) with a dark icon, no outline.
+    val container = rememberArtworkCardColor(song.albumArtUriString, scheme.surfaceContainerHigh, isDark, ::pastelCardContainer)
+    val lightContainer = container.luminance() > 0.45f
+    val titleColor = if (lightContainer) Color(0xFF1B1B1F) else Color(0xFFF6F2FA)
+    val playBg = rememberArtworkCardColor(song.albumArtUriString, scheme.primary, isDark, ::pastelCardAccent)
+    val playFg = if (playBg.luminance() > 0.4f) lerp(playBg, Color.Black, 0.82f) else Color.White
+    val cardShape = RoundedCornerShape(24.dp)
+
+    Column(
+        modifier = modifier
+            .width(artSize + 16.dp)
+            .clip(cardShape)
+            .background(container)
+            .clickable(onClick = onClick)
+            .padding(8.dp)
+    ) {
+        Box(modifier = Modifier.size(artSize)) {
+            SmartImage(
+                model = song.albumArtUriString,
+                contentDescription = song.title,
+                contentScale = ContentScale.Crop,
+                targetSize = SmartImageCardTargetSize,
+                crossfadeDurationMillis = 0,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 6.dp, end = 0.dp, top = 8.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = GoogleSansRounded,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = song.displayArtist,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = titleColor.copy(alpha = 0.72f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(playBg)
+                    .clickable(onClick = onClick),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isPlaying) {
+                    EqualizerAnimation(
+                        modifier = Modifier.size(width = 16.dp, height = 14.dp),
+                        isPlaying = true,
+                        color = playFg,
+                        barCount = 3
+                    )
+                } else {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = playFg, modifier = Modifier.size(26.dp))
+                }
+            }
+        }
+    }
+}
+
+/** Uncontained Quick Picks card size, the same on Home and Explore. */
+private val UncontainedCardSize = 156.dp
 
 private val EQUALIZER_DURATIONS = intArrayOf(550, 750, 450, 650)
 private val EQUALIZER_DELAYS = intArrayOf(0, 120, 240, 360)
@@ -803,78 +951,14 @@ private fun CarouselItemScope.CenteredHeroCard(
                         )
                     }
 
-                    MaterialTheme(
-                        colorScheme = MaterialTheme.colorScheme.copy(
-                            surface = MaterialTheme.colorScheme.surfaceContainerHigh
-                        )
-                    ) {
-                        DropdownMenu(
-                            expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false },
-                            shape = RoundedCornerShape(16.dp)
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "Play next",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onPlayNext(song)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "Add to queue",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onAddToQueue(song)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "Download",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onDownload(song)
-                                }
-                            )
-                        }
-                    }
+                    QuickPickOptionsMenu(
+                        expanded = menuExpanded,
+                        onDismiss = { menuExpanded = false },
+                        song = song,
+                        onPlayNext = onPlayNext,
+                        onAddToQueue = onAddToQueue,
+                        onDownload = onDownload
+                    )
                 }
             }
 
@@ -980,33 +1064,54 @@ private fun QuickPickPill(
     song: Song,
     width: Dp,
     isPlaying: Boolean,
-    loadArtImmediately: Boolean = true,
+    themeStateHolder: com.unshoo.pixelmusic.presentation.viewmodel.ThemeStateHolder,
     onClick: () -> Unit
 ) {
-    val context = LocalContext.current
-    val targetBg = if (isPlaying) MaterialTheme.colorScheme.primaryContainer
-    else MaterialTheme.colorScheme.surfaceContainerHigh
+    // Coloured like the Recently Played pills: the artwork's own Material scheme
+    // (primary container), the playing song squares its corners.
+    val isDark = com.unshoo.pixelmusic.ui.theme.LocalPixelMusicDarkTheme.current
+    val albumSchemeState by remember(song.albumArtUriString, themeStateHolder) {
+        themeStateHolder.getAlbumColorSchemeFlow(song.albumArtUriString.orEmpty())
+    }.collectAsStateWithLifecycle()
+    val albumScheme = remember(albumSchemeState, isDark) {
+        albumSchemeState?.let { if (isDark) it.dark else it.light }
+    }
+    val scheme = MaterialTheme.colorScheme
     val bgColor by animateColorAsState(
-        targetValue = targetBg,
-        animationSpec = tween(durationMillis = 220),
+        targetValue = albumScheme?.primaryContainer
+            ?: if (isPlaying) scheme.primaryContainer else scheme.surfaceContainer,
+        animationSpec = tween(durationMillis = 280),
         label = "QuickPickBg"
     )
+    val fgColor by animateColorAsState(
+        targetValue = albumScheme?.onPrimaryContainer
+            ?: if (isPlaying) scheme.onPrimaryContainer else scheme.onSurface,
+        animationSpec = tween(durationMillis = 280),
+        label = "QuickPickFg"
+    )
+    val corner by animateDpAsState(
+        targetValue = if (isPlaying) 14.dp else QuickPicksPillHeight / 2,
+        animationSpec = tween(durationMillis = 280),
+        label = "QuickPickCorner"
+    )
+    val shape = RoundedCornerShape(corner)
     Card(
         modifier = Modifier
             .width(width)
             .height(QuickPicksPillHeight)
+            .clip(shape)
             .bounceClick(scaleDown = 0.96f) { onClick() },
-        shape = RoundedCornerShape(QuickPicksPillHeight / 2),
-        colors = CardDefaults.cardColors(containerColor = bgColor),
+        shape = shape,
+        colors = CardDefaults.cardColors(containerColor = bgColor, contentColor = fgColor),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight()
-                .padding(horizontal = 8.dp),
+                .padding(start = (QuickPicksPillHeight - QuickPicksPillArtSize) / 2, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             SmartImage(
                 model = song.albumArtUriString,
@@ -1022,21 +1127,34 @@ private fun QuickPickPill(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = song.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = fgColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = song.artist,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                    text = song.displayArtist,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = fgColor.copy(alpha = 0.80f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
         }
     }
+}
+
+/** Pill width from the text it holds, in the same steps as Recently Played. */
+private fun quickPickPillWidth(song: Song): Dp {
+    val weighted = song.title.trim().length + song.displayArtist.trim().length * 0.55f
+    val step = when {
+        weighted < 18f -> 0
+        weighted < 28f -> 1
+        weighted < 40f -> 2
+        weighted < 54f -> 3
+        else -> 4
+    }
+    return QuickPicksWidthSteps[step.coerceIn(0, QuickPicksWidthSteps.lastIndex)]
 }
 
 private data class QuickPicksColumnModel(
@@ -1061,10 +1179,8 @@ private fun buildQuickPickColumns(songs: List<Song>): List<QuickPicksColumnModel
 
 private fun buildQuickPickRows(songs: List<Song>): List<QuickPicksPillRow> {
     val groups = songs.chunked(QuickPicksPillsPerColumn).take(QuickPicksLimit / QuickPicksPillsPerColumn)
-    val columns = groups.mapIndexed { colIndex, group ->
-        val widthStep = QuickPicksWidthSteps[colIndex % QuickPicksWidthSteps.size]
-        group.map { QuickPicksPillCell(it, widthStep) }
-    }
+    // Each pill sized to its own text, so the rows stagger like Recently Played.
+    val columns = groups.map { group -> group.map { QuickPicksPillCell(it, quickPickPillWidth(it)) } }
     // Transpose columns -> rows
     val rows = mutableListOf<QuickPicksPillRow>()
     for (rowIdx in 0 until QuickPicksPillsPerColumn) {
@@ -1264,6 +1380,90 @@ private fun QuickPickClassicCard(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Quick pick options: play next, add to queue, download. */
+@Composable
+private fun QuickPickOptionsMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    song: Song,
+    onPlayNext: (Song) -> Unit,
+    onAddToQueue: (Song) -> Unit,
+    onDownload: (Song) -> Unit
+) {
+    MaterialTheme(
+        colorScheme = MaterialTheme.colorScheme.copy(
+            surface = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    ) {
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismiss,
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "Play next",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onPlayNext(song)
+                }
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "Add to queue",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onAddToQueue(song)
+                }
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "Download",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onDownload(song)
+                }
+            )
         }
     }
 }

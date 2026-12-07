@@ -80,7 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.unshoo.pixelmusic.R
-import com.unshoo.pixelmusic.presentation.viewmodel.LastFmTrack
+import com.unshoo.pixelmusic.data.listenbrainz.MixTrack
 import com.unshoo.pixelmusic.ui.theme.ExpTitleTypography
 import com.unshoo.pixelmusic.ui.theme.GoogleSansRounded
 import com.unshoo.pixelmusic.ui.theme.fastSpatial
@@ -96,6 +96,7 @@ fun AiPlaylistSheet(
         timePeriod: String,
         seedTrackName: String,
         seedArtistName: String,
+        seedTrackMbid: String?,
         seedArtistInput: String,
         tagInput: String
     ) -> Unit,
@@ -104,9 +105,9 @@ fun AiPlaylistSheet(
     status: String?,
     error: String?,
     onRetry: () -> Unit,
-    topTracks: List<LastFmTrack> = emptyList(),
+    topTracks: List<MixTrack> = emptyList(),
     topArtists: List<String> = emptyList(),
-    searchTrackResults: List<LastFmTrack> = emptyList(),
+    searchTrackResults: List<MixTrack> = emptyList(),
     searchArtistResults: List<String> = emptyList(),
     isSearchingSeeds: Boolean = false,
     isSearchingTopSeeds: Boolean = false,
@@ -121,6 +122,8 @@ fun AiPlaylistSheet(
 
     var seedTrackName by remember { mutableStateOf("") }
     var seedArtistName by remember { mutableStateOf("") }
+    // MBID of a seed picked from the lists below; dropped when the name is typed by hand.
+    var seedTrackMbid by remember { mutableStateOf<String?>(null) }
     var seedArtistInput by remember { mutableStateOf("") }
     var tagInput by remember { mutableStateOf("") }
     var timePeriod by remember { mutableStateOf("overall") }
@@ -283,7 +286,7 @@ fun AiPlaylistSheet(
                         color = if (isSuccess) colors.tertiary else colors.primary
                     )
                     Text(
-                        text = if (isSuccess) "Your sonic journey is ready" else "Based on your Last.fm history",
+                        text = if (isSuccess) "Your sonic journey is ready" else "Based on your ListenBrainz history",
                         style = MaterialTheme.typography.titleMedium,
                         fontFamily = GoogleSansRounded,
                         color = if (isSuccess) colors.tertiary else colors.onSurfaceVariant
@@ -293,7 +296,7 @@ fun AiPlaylistSheet(
 
             // Description text
             Text(
-                text = "Generate a tailored mix based on your Last.fm profile directly into your Daily Mix.",
+                text = "Generate a tailored mix based on your ListenBrainz profile directly into your Daily Mix.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurfaceVariant,
                 modifier = Modifier.fillMaxWidth()
@@ -489,7 +492,7 @@ fun AiPlaylistSheet(
                 ) {
                     OutlinedTextField(
                         value = seedTrackName,
-                        onValueChange = { seedTrackName = it },
+                        onValueChange = { seedTrackName = it; seedTrackMbid = null },
                         label = { Text("Seed Track Name") },
                         placeholder = { Text("e.g. Blinding Lights") },
                         trailingIcon = {
@@ -506,7 +509,7 @@ fun AiPlaylistSheet(
                     )
                     OutlinedTextField(
                         value = seedArtistName,
-                        onValueChange = { seedArtistName = it },
+                        onValueChange = { seedArtistName = it; seedTrackMbid = null },
                         label = { Text("Seed Artist Name") },
                         placeholder = { Text("e.g. The Weeknd") },
                         modifier = Modifier.fillMaxWidth(),
@@ -556,6 +559,7 @@ fun AiPlaylistSheet(
                                     onClick = {
                                         seedTrackName = track.name
                                         seedArtistName = track.artist
+                                        seedTrackMbid = track.recordingMbid
                                     },
                                     colors = colors.primaryContainer to colors.primary
                                 )
@@ -577,6 +581,7 @@ fun AiPlaylistSheet(
                                     onClick = {
                                         seedTrackName = track.name
                                         seedArtistName = track.artist
+                                        seedTrackMbid = track.recordingMbid
                                     },
                                     colors = colors.primaryContainer to colors.primary
                                 )
@@ -853,7 +858,7 @@ fun AiPlaylistSheet(
                                     isPressed = true
                                     tryAwaitRelease()
                                     isPressed = false
-                                    onGenerateClick(selectedMode, trackCount, timePeriod, seedTrackName, seedArtistName, seedArtistInput, tagInput)
+                                    onGenerateClick(selectedMode, trackCount, timePeriod, seedTrackName, seedArtistName, seedTrackMbid, seedArtistInput, tagInput)
                                 }
                             }
                         )

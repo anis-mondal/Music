@@ -414,28 +414,34 @@
     <string name="setcat_prefer_telegram_alternative_title">Prefer Alternatives (Local &amp; Telegram)</string>
     <string name="setcat_prefer_telegram_alternative_desc">Play matching local audio first, then Telegram, falling back to YouTube.</string>
 
-    <!-- Last.fm Integration -->
-    <string name="lastfm_integration">Last.fm Integration</string>
-    <string name="lastfm_integration_desc">Configure Last.fm scrobbling, now playing updates, and threshold parameters</string>
-    <string name="lastfm_not_logged_in">Not logged in</string>
-    <string name="lastfm_action_login">Log In</string>
-    <string name="lastfm_action_logout">Log Out</string>
-    <string name="lastfm_enable_scrobbling">Enable Scrobbling</string>
-    <string name="lastfm_enable_scrobbling_desc">Scrobble played songs to your Last.fm profile</string>
-    <string name="lastfm_now_playing">Update Now Playing</string>
-    <string name="lastfm_now_playing_desc">Update your Last.fm status with the current track</string>
-    <string name="lastfm_scrobbling_configuration">Scrobbling Configuration</string>
-    <string name="lastfm_scrobble_min_track_duration">Minimum Track Duration: %1$ds</string>
-    <string name="lastfm_scrobble_delay_percent">Scrobble Threshold Percentage: %1$d%%</string>
-    <string name="lastfm_scrobble_delay_seconds">Max Scrobble Threshold Duration: %1$ds</string>
-    <string name="lastfm_username">Username</string>
-    <string name="lastfm_password">Password</string>
-    <string name="lastfm_logging_in">Logging in…</string>
-    <string name="lastfm_login_failed">Login failed: %1$s</string>
-    <string name="lastfm_login_success">Logged in successfully!</string>
-    <string name="lastfm_logged_in_as">Logged in as %1$s</string>
-    <string name="lastfm_login_dialog_title">Link Last.fm Account</string>
-    <string name="lastfm_login_dialog_desc">Enter your Last.fm account credentials to authorize scrobbling.</string>
+    <!-- ListenBrainz Integration -->
+    <string name="listenbrainz_integration">ListenBrainz Integration</string>
+    <string name="listenbrainz_integration_desc">Link your account, send listens and tune when a song counts</string>
+    <string name="listenbrainz_not_logged_in">Not logged in</string>
+    <string name="listenbrainz_action_login">Log In</string>
+    <string name="listenbrainz_action_logout">Log Out</string>
+    <string name="listenbrainz_enable_scrobbling">Enable Scrobbling</string>
+    <string name="listenbrainz_enable_scrobbling_desc">Scrobble played songs to your ListenBrainz profile</string>
+    <string name="listenbrainz_now_playing">Update Now Playing</string>
+    <string name="listenbrainz_now_playing_desc">Update your ListenBrainz status with the current track</string>
+    <string name="listenbrainz_scrobbling_configuration">Scrobbling Configuration</string>
+    <string name="listenbrainz_scrobble_min_track_duration">Minimum Track Duration: %1$ds</string>
+    <string name="listenbrainz_scrobble_delay_percent">Scrobble Threshold Percentage: %1$d%%</string>
+    <string name="listenbrainz_scrobble_delay_seconds">Max Scrobble Threshold Duration: %1$ds</string>
+    <string name="listenbrainz_token">User token</string>
+    <string name="listenbrainz_get_token">Get your token</string>
+    <string name="listenbrainz_checking_token">Checking token…</string>
+    <string name="listenbrainz_token_required">Paste your ListenBrainz user token</string>
+    <string name="listenbrainz_logged_out">Unlinked from ListenBrainz</string>
+    <string name="listenbrainz_tap_to_unlink">Tap to unlink</string>
+    <string name="listenbrainz_tap_to_link">Tap to link your account and send listens</string>
+    <string name="listenbrainz_token_url" translatable="false">https://listenbrainz.org/settings/</string>
+    <string name="listenbrainz_logging_in">Logging in…</string>
+    <string name="listenbrainz_login_failed">Login failed: %1$s</string>
+    <string name="listenbrainz_login_success">Logged in successfully!</string>
+    <string name="listenbrainz_logged_in_as">Logged in as %1$s</string>
+    <string name="listenbrainz_login_dialog_title">Link ListenBrainz Account</string>
+    <string name="listenbrainz_login_dialog_desc">Paste the user token from your ListenBrainz settings page. It lets PixelMusic send your listens and read your stats.</string>
     <string name="setcat_telegram_artwork_title">Use online artwork for Telegram songs</string>
     <string name="setcat_telegram_artwork_desc">Match Telegram tracks with YouTube Music to use high-quality cover art.</string>
     <string name="setcat_playback_client_title">Playback Client</string>
@@ -446,6 +452,10 @@
     <!-- Blur Settings -->
     <string name="settings_show_scrollbar_title">Show Scrollbar</string>
     <string name="settings_show_scrollbar_desc">Display lateral scrollbar on music lists for quick scrolling</string>
+    <string name="settings_seeker_animation_title">Seeker Animation</string>
+    <string name="settings_seeker_animation_desc">Smoothly glide the player seeker when switching tracks</string>
+    <string name="settings_seeker_animation_duration_label">Seeker Animation Duration</string>
+    <string name="settings_seeker_animation_duration_default">Default</string>
     <string name="blur_settings_title">Blur Settings</string>
     <string name="blur_settings_desc">Customize blur effects across the app</string>
     <string name="blur_settings_use_blur_effects">Use blur effects</string>
@@ -519,6 +529,7 @@
     <string name="home_queue_history_clear_button">Clear history</string>
     <string name="home_recently_added_title">Recently added</string>
     <string name="home_recently_added_new">NEW</string>
+    <string name="home_recently_added_latest">Latest addition</string>
     <string name="customize_home_title">Customize Home</string>
     <string name="customize_home_desc">Reorder, remove and add Home sections</string>
     <string name="customize_home_tab_items">Items</string>
@@ -550,6 +561,9 @@
     <string name="home_most_played_songs">Songs</string>
     <string name="home_most_played_albums">Albums</string>
     <string name="home_most_played_artists">Artists</string>
+    <string name="most_listened_kind_plays">%1$s · %2$d plays</string>
+    <string name="most_listened_filter">Show songs, albums or artists</string>
+    <string name="most_listened_empty">Nothing played yet in this range</string>
     <string name="settings_search_hint">Search settings…</string>
     <string name="settings_search_clear">Clear search</string>
     <string name="settings_search_no_results">No matching settings</string>
@@ -564,4 +578,9 @@
     <string name="customize_home_greeting_custom_desc">Leave empty for the automatic time-of-day greeting. {name} = your name.</string>
     <string name="customize_home_quick_picks_discover">Quick Picks (Discover)</string>
     <string name="customize_home_quick_picks_last_listen">Last Listen</string>
+    <string name="listened_one_song">1 Song</string>
+    <string name="listened_songs">%1$d Songs</string>
+    <string name="listened_one_album">1 Album</string>
+    <string name="listened_albums">%1$d Albums</string>
+    <string name="listened_count_duration">%1$s · %2$d min</string>
 </resources>
