@@ -146,6 +146,8 @@ fun QuickPicksSection(
     onDownload: ((Song) -> Unit)? = null,
     playerViewModel: PlayerViewModel = hiltViewModel(),
     songInfoViewModel: SongInfoBottomSheetViewModel = hiltViewModel(),
+    /** False when the caller draws its own section header (Explore). */
+    showHeader: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     if (songs.isEmpty()) return
@@ -191,7 +193,7 @@ fun QuickPicksSection(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
+        if (showHeader) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp),
@@ -224,7 +226,50 @@ fun QuickPicksSection(
             }
         }
         
-        if (displayMode == QuickPicksDisplayMode.M3_MULTI_BROWSE) {
+        if (displayMode == QuickPicksDisplayMode.PICK_CARDS) {
+            // Classic: the Explore Quick Picks cards. The current track's card rounds all four
+            // corners and its button shows pause while it plays; tapping it toggles playback.
+            val limitSongs = remember(songs) { songs.take(20) }
+            val cards = limitSongs.map { song ->
+                val current = song.id == (currentPlayingId ?: currentSongId)
+                com.unshoo.pixelmusic.presentation.components.explore.ExploreCardItem(
+                    key = song.id,
+                    title = song.title,
+                    subtitle = song.displayArtist,
+                    artworkUrl = song.albumArtUriString,
+                    isCurrent = current,
+                    isPlaying = current && isPlaybackActive,
+                )
+            }
+            var menuIndex by remember { mutableStateOf<Int?>(null) }
+            val paletteStyle by playerViewModel.albumArtPaletteStyle.collectAsStateWithLifecycle()
+            Box {
+                androidx.compose.runtime.CompositionLocalProvider(
+                    com.unshoo.pixelmusic.presentation.components.explore.LocalExplorePaletteStyle provides paletteStyle
+                ) {
+                com.unshoo.pixelmusic.presentation.components.explore.ExplorePickRail(
+                    items = cards,
+                    onItemClick = { i ->
+                        val song = limitSongs[i]
+                        if (song.id == currentPlayingId) playerViewModel.playPause() else onSongClick(song)
+                    },
+                    onItemLongClick = { i -> menuIndex = i },
+                )
+                }
+                menuIndex?.let { i ->
+                    limitSongs.getOrNull(i)?.let { song ->
+                        QuickPickOptionsMenu(
+                            expanded = true,
+                            onDismiss = { menuIndex = null },
+                            song = song,
+                            onPlayNext = { handlePlayNext(it); menuIndex = null },
+                            onAddToQueue = { handleAddToQueue(it); menuIndex = null },
+                            onDownload = { handleDownload(it); menuIndex = null },
+                        )
+                    }
+                }
+            }
+        } else if (displayMode == QuickPicksDisplayMode.M3_MULTI_BROWSE) {
             // Multi-browse: the Most listened song cards (artwork fading into its own colour),
             // with the artist instead of a play count and no rank badge. The playing song shows
             // an equalizer in the corner.

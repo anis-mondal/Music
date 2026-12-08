@@ -26,12 +26,25 @@ sealed class Screen(val route: String) {
         fun createRoute(playlistId: String) = "feed_playlist_detail/${java.net.URLEncoder.encode(playlistId, "UTF-8")}"
     }
 
+    object PodcastHome : Screen("podcast_home")
+    object PodcastSearch : Screen("podcast_search?query={query}") {
+        fun createRoute(query: String? = null) =
+            if (query.isNullOrBlank()) "podcast_search" else "podcast_search?query=${android.net.Uri.encode(query)}"
+    }
+    object PodcastCategory : Screen("podcast_category/{title}") {
+        fun createRoute(title: String) = "podcast_category/${android.net.Uri.encode(title)}"
+    }
+    object PodcastShow : Screen("podcast_show/{browseId}") {
+        fun createRoute(browseId: String) = "podcast_show/${android.net.Uri.encode(browseId)}"
+    }
+
     object SmartMix : Screen("smart_mix")
 
     object  DailyMixScreen : Screen("daily_mix")
     object RecentlyPlayed : Screen("recently_played")
     object QuickPicksAll : Screen("quick_picks_all")
     object Stats : Screen("stats")
+    object ListeningInsights : Screen("listening_insights")
     object MostListened : Screen("most_listened?kind={kind}&range={range}") {
         fun createRoute(kind: Int, range: String) = "most_listened?kind=$kind&range=$range"
     }

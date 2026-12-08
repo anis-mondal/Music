@@ -308,14 +308,75 @@ class PlaybackStatsRepository @Inject constructor(
         )
     }
 
+    /** Every recorded playback event, already sanitised. */
+    suspend fun loadEventsSnapshot(): List<PlaybackEvent> = withContext(Dispatchers.IO) {
+        readEvents()
+    }
+
+    /** Start and end of [range] as [loadSummary] would use them. */
+    fun rangeBounds(
+        range: StatsTimeRange,
+        events: List<PlaybackEvent>,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Pair<Long?, Long> = range.resolveBounds(events, nowMillis, zoneId)
+
+    /**
+     * Summary over an explicit window. [range] only decides how the timeline is
+     * bucketed (DAY gives six four-hour buckets for the day that holds [endMillis]).
+     */
+    fun summaryBetween(
+        range: StatsTimeRange,
+        songs: List<Song>,
+        events: List<PlaybackEvent>,
+        startMillis: Long?,
+        endMillis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): PlaybackStatsSummary = buildSummaryFromEvents(
+        range = range,
+        songs = songs,
+        nowMillis = endMillis,
+        allEvents = events,
+        zoneId = zoneId,
+        boundsOverride = startMillis to endMillis
+    )
+
+    /** Per-song playback segments clipped to [startMillis, endMillis]. */
+    fun segmentsBetween(
+        events: List<PlaybackEvent>,
+        startMillis: Long?,
+        endMillis: Long
+    ): List<PlaybackSegment> {
+        val lower = startMillis ?: Long.MIN_VALUE
+        return events
+            .mapNotNull { event ->
+                val start = max(event.startMillis(), lower)
+                val end = min(event.endMillis(), endMillis)
+                if (end <= start) null else event.copy(
+                    timestamp = end,
+                    durationMs = end - start,
+                    startTimestamp = start,
+                    endTimestamp = end
+                )
+            }
+            .groupBy { it.songId }
+            .flatMap { (_, songEvents) -> mergeSongEvents(songEvents) }
+            .sortedBy { it.startMillis }
+    }
+
+    /** Overlap-free listening spans for [segments]. */
+    fun mergedSpans(segments: List<PlaybackSegment>): List<PlaybackSpan> =
+        mergeSpans(segments.map { PlaybackSpan(it.startMillis, it.endMillis) })
+
     internal fun buildSummaryFromEvents(
         range: StatsTimeRange,
         songs: List<Song>,
         nowMillis: Long,
         allEvents: List<PlaybackEvent>,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        boundsOverride: Pair<Long?, Long>? = null
     ): PlaybackStatsSummary {
-        val (startBound, endBound) = range.resolveBounds(allEvents, nowMillis, zoneId)
+        val (startBound, endBound) = boundsOverride ?: range.resolveBounds(allEvents, nowMillis, zoneId)
         val filteredEvents = allEvents.mapNotNull { event ->
             val start = event.startMillis()
             val end = event.endMillis()
@@ -388,10 +449,12 @@ class PlaybackStatsRepository @Inject constructor(
 
         val topGenres = segmentsBySong.entries
             .groupBy { (songId, _) ->
-                // Use stored event genre as fallback when song is no longer in library
-                val genre = songMap[songId]?.genre
-                    ?: normalizedEvents.lastOrNull { it.songId == songId }?.genre
-                if (genre.isNullOrBlank() || genre in UNKNOWN_GENRE_KEYS) null else genre
+                // The song's own tag when it is a real genre (not a source such as "YouTube"),
+                // then the genre stored with its plays, then the genre looked up for it before
+                // (the same lookup the song info sheet uses).
+                songMap[songId]?.genre?.let(WrappedGenreResolver::normalize)
+                    ?: normalizedEvents.lastOrNull { it.songId == songId }?.genre?.let(WrappedGenreResolver::normalize)
+                    ?: WrappedGenreResolver.cachedGenre(context, songId)
             }
             .filterKeys { it != null }
             .map { (genre, groupedSongs) ->

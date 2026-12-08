@@ -4542,30 +4542,29 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun triggerArtistNavigationFromPlayer(artistIdStr: String) {
-        if (artistIdStr.isBlank() || artistIdStr == "0" || artistIdStr == "-1") {
-            return
-        }
-
         val existingJob = artistNavigationJob
         if (existingJob != null && existingJob.isActive) {
             return
         }
 
-        artistNavigationJob?.cancel()
         artistNavigationJob = viewModelScope.launch {
-            var resolvedId = artistIdStr
+            fun isMissing(id: String?) = id.isNullOrBlank() || id == "0" || id == "-1" || id == "null"
+            var resolvedId: String? = artistIdStr.trim()
             val currentSong = playbackStateHolder.stablePlayerState.value.currentSong
-            
-            if (resolvedId == "-1" && currentSong != null) {
-                val idFromName = musicRepository.getArtistIdByName(currentSong.artist)
-                if (idFromName != null) {
-                    resolvedId = idFromName.toString()
-                }
+
+            // Streamed songs often carry no artist id (-1/0). Resolve it from the artist name
+            // instead of silently ignoring the tap; the artist screen also accepts a name.
+            if (isMissing(resolvedId) && currentSong != null) {
+                val primaryName = currentSong.artists.firstOrNull()?.name?.takeIf { it.isNotBlank() }
+                    ?: currentSong.displayArtist.split(",", "&", " feat", " ft.").firstOrNull()?.trim()
+                    ?: currentSong.artist
+                resolvedId = currentSong.artists.firstOrNull { !it.channelId.isNullOrBlank() }?.channelId
+                    ?: primaryName.takeIf { it.isNotBlank() }?.let { name ->
+                        musicRepository.getArtistIdByName(name)?.takeIf { it > 0L }?.toString() ?: name
+                    }
             }
 
-            if (resolvedId == "0" || resolvedId == "-1") {
-                return@launch
-            }
+            if (isMissing(resolvedId)) return@launch
 
             collapsePlayerSheet()
 
@@ -4574,7 +4573,7 @@ class PlayerViewModel @Inject constructor(
                 awaitPlayerCollapse()
             }
 
-            _artistNavigationRequests.emit(resolvedId)
+            _artistNavigationRequests.emit(android.net.Uri.encode(resolvedId!!))
         }
     }
 
@@ -4613,6 +4612,14 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun normalizeArtworkForResolvedSong(song: Song, mediaItem: MediaItem): Song {
+        // Same song already on screen: keep its artwork. The media item often carries another
+        // URL for the same cover (a resized thumbnail or a provider URI); switching to it made
+        // the mini player reload the cover and its colours right after playback started.
+        val displayed = playbackStateHolder.stablePlayerState.value.currentSong
+        val displayedArt = displayed?.albumArtUriString?.takeIf { it.isNotBlank() }
+        if (displayed != null && displayedArt != null && displayed.id == song.id) {
+            return if (song.albumArtUriString != displayedArt) song.copy(albumArtUriString = displayedArt) else song
+        }
         val rawMetadataArtwork =
             mediaItem.mediaMetadata.artworkUri?.toString()?.takeIf { it.isNotBlank() }
                 ?: mediaItem.mediaMetadata.extras
@@ -8589,12 +8596,12 @@ class PlayerViewModel @Inject constructor(
 internal fun Song.withRepositoryHydration(repositorySong: Song): Song {
     if (id != repositorySong.id) return this
 
+    // The cover already shown wins: taking the stored URL (often another size or source of the
+    // same cover) reloaded the artwork and colours a moment after playback started. Deliberate
+    // cover changes go through the artwork-refresh path, which sets the song directly.
     val hydratedArtworkUri = when {
-        repositorySong.albumArtUriString.isNullOrBlank() -> albumArtUriString
         albumArtUriString.isNullOrBlank() -> repositorySong.albumArtUriString
-        areEquivalentArtworkUrisForSong(id, albumArtUriString, repositorySong.albumArtUriString) ->
-            albumArtUriString
-        else -> repositorySong.albumArtUriString
+        else -> albumArtUriString
     }
 
     return repositorySong.copy(
@@ -8603,26 +8610,6 @@ internal fun Song.withRepositoryHydration(repositorySong: Song): Song {
         duration = repositorySong.duration.takeIf { it > 0L } ?: duration,
         lyrics = repositorySong.lyrics ?: lyrics
     )
-}
-
-internal fun areEquivalentArtworkUrisForSong(
-    songId: String,
-    firstUri: String?,
-    secondUri: String?
-): Boolean {
-    if (firstUri == secondUri) return true
-    if (firstUri.isNullOrBlank() || secondUri.isNullOrBlank()) return false
-
-    val targetSongId = songId.toLongOrNull() ?: return false
-
-    fun resolveUriSongId(uri: String): Long? {
-        return LocalArtworkUri.parseSongId(uri)
-            ?: SharedArtworkContentProvider.parseSongId(uri)
-    }
-
-    val firstSongId = resolveUriSongId(firstUri)
-    val secondSongId = resolveUriSongId(secondUri)
-    return firstSongId == targetSongId && secondSongId == targetSongId
 }
 
 internal fun Song.improvesLyricsLookupComparedTo(previousSong: Song): Boolean {
