@@ -2,14 +2,6 @@
 
 package com.unshoo.pixelmusic.presentation.screens
 
-import androidx.compose.material3.MaterialShapes
-import androidx.compose.material3.toShape
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import com.unshoo.pixelmusic.data.model.AlbumSongSource
-import com.unshoo.pixelmusic.data.model.combineAlbumTracks
-
 import com.unshoo.pixelmusic.presentation.navigation.navigateSafely
 import com.unshoo.pixelmusic.presentation.navigation.navigateSafelyReplacing
 
@@ -121,7 +113,10 @@ import com.unshoo.pixelmusic.presentation.viewmodel.AlbumDetailViewModel
 import com.unshoo.pixelmusic.presentation.viewmodel.PlayerViewModel
 import com.unshoo.pixelmusic.presentation.viewmodel.PlaylistViewModel
 import com.unshoo.pixelmusic.utils.formatSongCount
-import com.unshoo.pixelmusic.utils.shapes.RoundedStarShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.ui.res.painterResource
+import com.unshoo.pixelmusic.data.database.SourceType
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.compose.ui.res.stringResource
@@ -136,7 +131,12 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.unshoo.pixelmusic.utils.shapes.RoundedStarShape
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -147,20 +147,28 @@ import com.unshoo.pixelmusic.presentation.components.MultiSelectionBottomSheet
 import com.unshoo.pixelmusic.presentation.components.subcomps.SelectionActionRow
 import androidx.compose.foundation.layout.Row
 
-private const val UseSharedCollapsibleTopBarProbe = true
+
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun AlbumDetailScreen(
     albumId: String,
+    editions: String,
     navController: NavController,
     playerViewModel: PlayerViewModel,
     viewModel: AlbumDetailViewModel = hiltViewModel(),
     playlistViewModel: PlaylistViewModel = hiltViewModel()
 ) {
+    val sources = remember(editions) {
+        editions.split(',').mapNotNull { entry ->
+            val id = entry.substringBefore(':').toLongOrNull() ?: return@mapNotNull null
+            val source = entry.substringAfter(':', "").toIntOrNull() ?: return@mapNotNull null
+            id to source
+        }
+    }
+    val index = sources.indexOfFirst { it.first.toString() == albumId }
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val selectedSourceName by viewModel.selectedSource.collectAsStateWithLifecycle()
     val stablePlayerState by playerViewModel.stablePlayerState.collectAsStateWithLifecycle()
     val favoriteIds by playerViewModel.favoriteSongIds.collectAsStateWithLifecycle()
     val navBarCompactMode by playerViewModel.navBarCompactMode.collectAsStateWithLifecycle()
@@ -287,20 +295,7 @@ fun AlbumDetailScreen(
 
             uiState.album != null -> {
                 val album = uiState.album!!
-                val availableSources = remember(uiState.songs) {
-                    AlbumSongSource.entries.filter { source ->
-                        source == AlbumSongSource.ALL || uiState.songs.any(source::includes)
-                    }
-                }
-                val selectedSource = availableSources.firstOrNull { it.name == selectedSourceName }
-                    ?: AlbumSongSource.ALL
-                val songs = remember(uiState.songs, selectedSource, availableSources) {
-                    when {
-                        selectedSource != AlbumSongSource.ALL -> uiState.songs.filter(selectedSource::includes)
-                        availableSources.size > 2 -> combineAlbumTracks(uiState.songs)
-                        else -> uiState.songs
-                    }
-                }
+                val songs = uiState.songs
                 val songsByDisc = remember(songs) {
                     songs.groupBy { it.discNumber ?: 1 }
                 }
@@ -506,147 +501,162 @@ fun AlbumDetailScreen(
                         )
                     }
 
-                    val albumDropdownMenu = @Composable {
-                        DropdownMenu(
-                            expanded = showActionsMenu,
-                            onDismissRequest = { showActionsMenu = false }
+                    if (showActionsMenu && !isSelectionMode) {
+                        ModalBottomSheet(
+                            onDismissRequest = { showActionsMenu = false },
+                            sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
                         ) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.download_album)) },
-                                leadingIcon = { Icon(Icons.Rounded.Download, null) },
-                                onClick = {
-                                    showActionsMenu = false
-                                    songs.forEach { song ->
-                                        val ytId = song.youtubeId ?: if (song.id.startsWith("youtube_")) song.id.removePrefix("youtube_") else null
-                                        if (ytId != null) {
-                                            val req = androidx.work.OneTimeWorkRequestBuilder<com.unshoo.pixelmusic.data.remote.youtube.SongDownloadWorker>()
-                                                .setInputData(androidx.work.workDataOf(com.unshoo.pixelmusic.data.remote.youtube.SongDownloadWorker.SONG_KEY to ytId))
-                                                .addTag("album_dl")
-                                                .build()
-                                            androidx.work.WorkManager.getInstance(context).enqueueUniqueWork("dl_$ytId", androidx.work.ExistingWorkPolicy.KEEP, req)
-                                        }
-                                    }
-                                    android.widget.Toast.makeText(context, context.getString(R.string.toast_downloading_album_songs), android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.add_songs_to_playlist)) },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) },
-                                onClick = {
-                                    showActionsMenu = false
-                                    playlistSheetSongs = songs
-                                    showPlaylistBottomSheet = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(if (isAlbumLiked) stringResource(R.string.unlike_album) else stringResource(R.string.like_album)) },
-                                leadingIcon = { Icon(if (isAlbumLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, null) },
-                                onClick = {
-                                    showActionsMenu = false
-                                    viewModel.toggleAlbumLikeStatus(album)
-                                }
-                            )
-                            if (isAlbumLiked && viewModel.remoteBrowseId() != null) {
-                                DropdownMenuItem(
-                                    text = { Text("Remove saved album") },
-                                    onClick = { showActionsMenu = false; confirmAlbumRemoval = true }
+                            Column(
+                                Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 20.dp)
+                            ) {
+                                Text(album.title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 12.dp))
+                                Text(
+                                    "${album.artist} • ${formatSongCount(songs.size)}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 16.dp)
                                 )
+                                val actionModifier = Modifier.fillMaxWidth().background(
+                                    MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(8.dp)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    DropdownMenuItem(
+                                        modifier = actionModifier,
+                                        text = { Text(stringResource(R.string.download_album)) },
+                                        leadingIcon = { Icon(Icons.Rounded.Download, null) },
+                                        enabled = songs.any { it.youtubeId != null || it.id.startsWith("youtube_") },
+                                        onClick = {
+                                            showActionsMenu = false
+                                            songs.forEach { song ->
+                                                val ytId = song.youtubeId ?: if (song.id.startsWith("youtube_")) song.id.removePrefix("youtube_") else null
+                                                if (ytId != null) {
+                                                    val req = androidx.work.OneTimeWorkRequestBuilder<com.unshoo.pixelmusic.data.remote.youtube.SongDownloadWorker>()
+                                                        .setInputData(androidx.work.workDataOf(com.unshoo.pixelmusic.data.remote.youtube.SongDownloadWorker.SONG_KEY to ytId))
+                                                        .addTag("album_dl")
+                                                        .build()
+                                                    androidx.work.WorkManager.getInstance(context).enqueueUniqueWork("dl_$ytId", androidx.work.ExistingWorkPolicy.KEEP, req)
+                                                }
+                                            }
+                                            android.widget.Toast.makeText(context, context.getString(R.string.toast_downloading_album_songs), android.widget.Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        modifier = actionModifier,
+                                        text = { Text(stringResource(R.string.add_songs_to_playlist)) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) },
+                                        onClick = {
+                                            showActionsMenu = false
+                                            playlistSheetSongs = songs
+                                            showPlaylistBottomSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        modifier = actionModifier,
+                                        text = { Text(if (isAlbumLiked) stringResource(R.string.unlike_album) else stringResource(R.string.like_album)) },
+                                        leadingIcon = { Icon(if (isAlbumLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, null) },
+                                        onClick = {
+                                            showActionsMenu = false
+                                            viewModel.toggleAlbumLikeStatus(album)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        modifier = actionModifier,
+                                        text = { Text(stringResource(R.string.add_all_to_queue)) },
+                                        leadingIcon = { Icon(Icons.Rounded.Queue, null) },
+                                        onClick = {
+                                            showActionsMenu = false
+                                            songs.forEach { playerViewModel.addSongToQueue(it) }
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        modifier = actionModifier,
+                                        text = { Text(stringResource(R.string.play_next_in_queue)) },
+                                        leadingIcon = { Icon(Icons.Rounded.SkipNext, null) },
+                                        onClick = {
+                                            showActionsMenu = false
+                                            songs.reversed().forEach { playerViewModel.addSongNextToQueue(it) }
+                                        }
+                                    )
+                                }
+                                if (isAlbumLiked && viewModel.remoteBrowseId() != null) {
+                                    DropdownMenuItem(
+                                        modifier = Modifier.padding(top = 12.dp).fillMaxWidth()
+                                            .background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(16.dp)),
+                                        text = { Text(stringResource(R.string.album_remove_saved), color = MaterialTheme.colorScheme.onErrorContainer) },
+                                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.onErrorContainer) },
+                                        onClick = {
+                                            showActionsMenu = false
+                                            confirmAlbumRemoval = true
+                                        }
+                                    )
+                                }
                             }
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.add_all_to_queue)) },
-                                leadingIcon = { Icon(Icons.Rounded.Queue, null) },
-                                onClick = {
-                                    showActionsMenu = false
-                                    songs.forEach { playerViewModel.addSongToQueue(it) }
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.play_next_in_queue)) },
-                                leadingIcon = { Icon(Icons.Rounded.Queue, null) },
-                                onClick = {
-                                    showActionsMenu = false
-                                    songs.reversed().forEach { playerViewModel.addSongNextToQueue(it) }
-                                }
-                            )
                         }
                     }
 
-                    val showSourceSwitcher = !isSelectionMode && availableSources.size > 2
-                    val albumActions: @Composable RowScope.() -> Unit = {
-                        if (showSourceSwitcher) {
-                            AlbumSourceButton(selectedSource) {
-                                val next = (availableSources.indexOf(selectedSource) + 1) % availableSources.size
-                                viewModel.selectSource(availableSources[next])
+                    val grouped = index >= 0 && sources.size > 1 && !isSelectionMode
+                    AlbumTopBar(
+                        album = album,
+                        songsCount = songs.size,
+                        collapseFraction = collapseFraction,
+                        headerHeight = currentTopBarHeightDp,
+                        headerImageRequestSize = headerImageRequestSize,
+                        onHeaderArtworkState = { state ->
+                            if (state is AsyncImagePainter.State.Success) {
+                                headerArtworkLoaded = true
+                            }
+                        },
+                        onBackPressed = {
+                            if (isSelectionMode) {
+                                multiSelectionState.clearSelection()
+                            } else {
+                                navController.popBackStack()
+                            }
+                        },
+                        onPlayClick = {
+                            if (songs.isNotEmpty()) {
+                                playerViewModel.playSongsShuffled(songs, album.title, startAtZero = true)
+                            }
+                        },
+                        grouped = grouped,
+                        actions = {
+                            if (grouped) {
+                                val source = sources[index].second
+                                val icon = when (source) {
+                                    SourceType.YOUTUBE -> R.drawable.ic_youtube
+                                    SourceType.TELEGRAM -> R.drawable.telegram
+                                    else -> R.drawable.rounded_folder_24
+                                }
+                                AlbumHeaderButton(leading = true, onClick = {
+                                    val next = sources[(index + 1) % sources.size].first
+                                    navController.navigateSafelyReplacing(
+                                        Screen.AlbumDetail.createRoute(next, editions), Screen.AlbumDetail.route
+                                    )
+                                }) {
+                                    Icon(
+                                        painterResource(icon), stringResource(R.string.switch_album_edition),
+                                        modifier = Modifier.size(20.dp),
+                                        tint = when (source) {
+                                            SourceType.YOUTUBE -> Color.Unspecified
+                                            SourceType.TELEGRAM -> Color(0xFF29A9EB)
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                }
+                            }
+                            Box {
+                                val open = {
+                                    if (isSelectionMode) showMultiSelectionSheet = true else showActionsMenu = true
+                                }
+                                val menu: @Composable () -> Unit = {
+                                    Icon(Icons.Rounded.MoreVert, stringResource(R.string.album_options_label), Modifier.size(20.dp))
+                                }
+                                if (grouped) AlbumHeaderButton(leading = false, onClick = open, content = menu)
+                                else IconButton(onClick = open) { menu() }
                             }
                         }
-                        Box {
-                            IconButton(onClick = {
-                                if (isSelectionMode) showMultiSelectionSheet = true
-                                else showActionsMenu = true
-                            }) {
-                                Icon(
-                                    Icons.Rounded.MoreVert,
-                                    contentDescription = "Options",
-                                    modifier = Modifier.offset(x = if (showSourceSwitcher) (-4).dp else 0.dp)
-                                )
-                            }
-                            if (!isSelectionMode) albumDropdownMenu()
-                        }
-                    }
-                    if (UseSharedCollapsibleTopBarProbe) {
-                        SharedAlbumTopBarProbe(
-                            album = album,
-                            songsCount = songs.size,
-                            collapseFraction = collapseFraction,
-                            headerHeight = currentTopBarHeightDp,
-                            headerImageRequestSize = headerImageRequestSize,
-                            onHeaderArtworkState = { state ->
-                                if (state is AsyncImagePainter.State.Success) {
-                                    headerArtworkLoaded = true
-                                }
-                            },
-                            onBackPressed = {
-                                if (isSelectionMode) {
-                                    multiSelectionState.clearSelection()
-                                } else {
-                                    navController.popBackStack()
-                                }
-                            },
-                            onPlayClick = {
-                                if (songs.isNotEmpty()) {
-                                    playerViewModel.playSongsShuffled(songs, album.title, startAtZero = true)
-                                }
-                            },
-                            showSourceSwitcher = showSourceSwitcher,
-                            actions = albumActions
-                        )
-                    } else {
-                        CollapsingAlbumTopBar(
-                            album = album,
-                            songsCount = songs.size,
-                            collapseFraction = collapseFraction,
-                            headerHeight = currentTopBarHeightDp,
-                            headerImageRequestSize = headerImageRequestSize,
-                            onHeaderArtworkState = { state ->
-                                if (state is AsyncImagePainter.State.Success) {
-                                    headerArtworkLoaded = true
-                                }
-                            },
-                            onBackPressed = {
-                                if (isSelectionMode) {
-                                    multiSelectionState.clearSelection()
-                                } else {
-                                    navController.popBackStack()
-                                }
-                            },
-                            onPlayClick = {
-                                if (songs.isNotEmpty()) {
-                                    playerViewModel.playSongsShuffled(songs, album.title, startAtZero = true)
-                                }
-                            },
-                            actions = albumActions
-                        )
-                    }
+                    )
                 }
             }
         }
@@ -906,42 +916,26 @@ fun AlbumDetailScreen(
 }
 
 @Composable
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-private fun AlbumSourceButton(source: AlbumSongSource, onClick: () -> Unit) {
-    val label = stringResource(when (source) {
-        AlbumSongSource.ALL -> R.string.album_source_all
-        AlbumSongSource.LOCAL -> R.string.album_source_local
-        AlbumSongSource.TELEGRAM -> R.string.album_source_telegram
-        AlbumSongSource.YOUTUBE -> R.string.album_source_youtube
-    })
-    val icon = when (source) {
-        AlbumSongSource.ALL -> R.drawable.rounded_library_music_24
-        AlbumSongSource.LOCAL -> R.drawable.rounded_folder_24
-        AlbumSongSource.TELEGRAM -> R.drawable.telegram
-        AlbumSongSource.YOUTUBE -> R.drawable.ic_youtube_cutout
-    }
-    val shape = MaterialShapes.Clover4Leaf.toShape()
-    IconButton(
+private fun AlbumHeaderButton(
+    leading: Boolean,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val start = if (leading) 24.dp else 6.dp
+    val end = if (leading) 6.dp else 24.dp
+    Surface(
         onClick = onClick,
-        modifier = Modifier.size(48.dp).semantics { stateDescription = label }
+        modifier = Modifier.padding(vertical = 4.dp).size(40.dp),
+        shape = RoundedCornerShape(topStart = start, bottomStart = start, topEnd = end, bottomEnd = end),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface
     ) {
-        Box(
-            modifier = Modifier.offset(x = 4.dp).size(36.dp)
-                .background(MaterialTheme.colorScheme.secondaryContainer, shape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                painter = painterResource(icon),
-                contentDescription = stringResource(R.string.album_source_switch),
-                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.size(18.dp)
-            )
-        }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { content() }
     }
 }
 
 @Composable
-private fun SharedAlbumTopBarProbe(
+private fun AlbumTopBar(
     album: Album,
     songsCount: Int,
     collapseFraction: Float,
@@ -950,7 +944,7 @@ private fun SharedAlbumTopBarProbe(
     onHeaderArtworkState: ((AsyncImagePainter.State) -> Unit)? = null,
     onBackPressed: () -> Unit,
     onPlayClick: () -> Unit,
-    showSourceSwitcher: Boolean,
+    grouped: Boolean,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     val surfaceColor = MaterialTheme.colorScheme.surface
@@ -1025,7 +1019,7 @@ private fun SharedAlbumTopBarProbe(
             containerColor = surfaceColor.copy(alpha = solidAlpha),
             collapsedTitleStartPadding = 68.dp,
             expandedTitleStartPadding = 24.dp,
-            collapsedTitleEndPadding = if (showSourceSwitcher) 104.dp else 56.dp,
+            collapsedTitleEndPadding = if (grouped) 92.dp else 56.dp,
             expandedTitleEndPadding = 136.dp,
             containerHeightRange = 112.dp to 56.dp,
             titleStyle = MaterialTheme.typography.headlineMedium.copy(
@@ -1065,192 +1059,8 @@ private fun SharedAlbumTopBarProbe(
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
                 .padding(end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             content = actions
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CollapsingAlbumTopBar(
-    album: Album,
-    songsCount: Int,
-    collapseFraction: Float,
-    headerHeight: Dp,
-    headerImageRequestSize: Size,
-    onHeaderArtworkState: ((AsyncImagePainter.State) -> Unit)? = null,
-    onBackPressed: () -> Unit,
-    onPlayClick: () -> Unit,
-    actions: @Composable RowScope.() -> Unit = {}
-) {
-    val surfaceColor = MaterialTheme.colorScheme.surface
-    val statusBarColor =
-        if (LocalPixelMusicDarkTheme.current) Color.Black.copy(alpha = 0.6f) else Color.White.copy(
-            alpha = 0.4f
-        )
-
-    // Animation Values
-    val fabScale = 1f - collapseFraction
-    val backgroundAlpha = collapseFraction
-    val headerContentAlpha = 1f - (collapseFraction * 2).coerceAtMost(1f)
-    val showExpandedArtwork = headerContentAlpha > 0.01f
-    val headerOverlayBrush = remember(surfaceColor, headerContentAlpha) {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color.Transparent,
-                surfaceColor.copy(alpha = 0.30f * headerContentAlpha),
-                surfaceColor.copy(alpha = 0.90f * headerContentAlpha),
-                surfaceColor.copy(alpha = headerContentAlpha)
-            )
-        )
-    }
-    val statusBarBrush = remember(statusBarColor) {
-        Brush.verticalGradient(
-            colors = listOf(
-                statusBarColor,
-                Color.Transparent
-            )
-        )
-    }
-    val solidAlpha = (collapseFraction * 2f).coerceIn(0f, 1f)
-    val expandedStatusBarFallback = remember(statusBarColor, surfaceColor) {
-        statusBarColor.compositeOver(surfaceColor)
-    }
-    val fallbackStatusBarColor = remember(expandedStatusBarFallback, surfaceColor, solidAlpha) {
-        lerpColor(expandedStatusBarFallback, surfaceColor, solidAlpha)
-    }
-
-    // Title animation
-    val titleScale = lerp(1f, 0.75f, collapseFraction)
-    val titlePaddingStart = lerp(24.dp, 58.dp, collapseFraction)
-    val titleMaxLines = if (collapseFraction < 0.5f) 2 else 1
-    val titleVerticalBias = lerp(1f, -1f, collapseFraction)
-    val animatedTitleAlignment =
-        BiasAlignment(horizontalBias = -1f, verticalBias = titleVerticalBias)
-    val titleContainerHeight = lerp(88.dp, 56.dp, collapseFraction)
-    val yOffsetCorrection = lerp((titleContainerHeight / 2) - 64.dp, 0.dp, collapseFraction)
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(headerHeight)
-            .clipToBounds()
-    ) {
-        PixelMusicStatusBarStyle(color = fallbackStatusBarColor)
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(headerHeight)
-                .background(surfaceColor.copy(alpha = backgroundAlpha))
-        ) {
-            if (showExpandedArtwork) {
-                SmartImage(
-                    model = album.albumArtUriString,
-                    contentDescription = stringResource(R.string.album_cover_for, album.title),
-                    contentScale = ContentScale.Crop,
-                    targetSize = headerImageRequestSize,
-                    allowHardware = true,
-                    crossfadeDurationMillis = 0,
-                    alpha = headerContentAlpha,
-                    onState = onHeaderArtworkState,
-                    modifier = Modifier.fillMaxSize()
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(headerOverlayBrush)
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(80.dp)
-                    .background(statusBarBrush)
-                    .align(Alignment.TopCenter)
-            )
-
-            // Top bar content (buttons, title, etc.)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-            ) {
-                FilledIconButton(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = 12.dp, top = 4.dp),
-                    onClick = onBackPressed,
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                ) {
-                    Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.auth_cd_back))
-                }
-
-                Box(
-                    modifier = Modifier
-                        .align(animatedTitleAlignment)
-                        .height(titleContainerHeight)
-                        .fillMaxWidth()
-                        .offset(y = yOffsetCorrection)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .padding(start = titlePaddingStart, end = 120.dp)
-                            .graphicsLayer {
-                                scaleX = titleScale
-                                scaleY = titleScale
-                            },
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Text(
-                            text = album.title,
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontSize = 26.sp,
-                                textGeometricTransform = TextGeometricTransform(scaleX = 1.2f),
-                            ),
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = titleMaxLines,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = stringResource(
-                                R.string.album_detail_meta_line,
-                                album.artist,
-                                formatSongCount(songsCount)
-                            ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                LargeExtendedFloatingActionButton(
-                    onClick = onPlayClick,
-                    shape = RoundedStarShape(sides = 8, curve = 0.05, rotation = 0f),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(16.dp)
-                        .graphicsLayer {
-                            scaleX = fabScale
-                            scaleY = fabScale
-                            alpha = fabScale
-                        }
-                ) {
-                    Icon(Icons.Rounded.Shuffle, contentDescription = stringResource(R.string.cd_shuffle_play_album))
-                }
-
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .statusBarsPadding()
-                        .padding(end = 4.dp),
-                    content = actions
-                )
-            }
-        }
     }
 }

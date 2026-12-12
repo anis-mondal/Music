@@ -6,8 +6,6 @@
 
 package com.unshoo.pixelmusic.presentation.screens
 
-import com.unshoo.pixelmusic.data.model.libraryAlbumKey
-
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -118,8 +116,7 @@ fun LibraryAlbumsTab(
         if (recommendedAlbums.isEmpty()) emptyList()
         else {
             val loadedIds = loadedAlbums.items.mapTo(hashSetOf()) { it.id }
-            val loadedKeys = loadedAlbums.items.mapNotNull { it.libraryAlbumKey() }.toSet()
-            recommendedAlbums.filterNot { it.id in loadedIds || it.libraryAlbumKey() in loadedKeys }
+            recommendedAlbums.filterNot { it.id in loadedIds }
         }
     }
     val recommendationCount = recommendations.size
@@ -341,7 +338,7 @@ fun LibraryAlbumsTab(
                                         val albumSpecificColorSchemeFlow = remember(album.albumArtUriString) {
                                             playerViewModel.themeStateHolder.getAlbumColorSchemeFlow(album.albumArtUriString ?: "")
                                         }
-                                        val rememberedOnClick = remember(album.id, onAlbumClick) {
+                                        val rememberedOnClick = remember(album, onAlbumClick) {
                                             { onAlbumClick(album) }
                                         }
                                         val rememberedOnLongPress = remember(album.id, onAlbumLongPress) {
@@ -421,7 +418,7 @@ fun LibraryAlbumsTab(
                                         val albumSpecificColorSchemeFlow = remember(album.albumArtUriString) {
                                             playerViewModel.themeStateHolder.getAlbumColorSchemeFlow(album.albumArtUriString ?: "")
                                         }
-                                        val rememberedOnClick = remember(album.id, onAlbumClick) {
+                                        val rememberedOnClick = remember(album, onAlbumClick) {
                                             { onAlbumClick(album) }
                                         }
                                         val rememberedOnLongPress = remember(album.id, onAlbumLongPress) {

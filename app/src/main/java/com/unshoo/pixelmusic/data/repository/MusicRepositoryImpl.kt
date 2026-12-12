@@ -43,7 +43,6 @@ import com.unshoo.pixelmusic.data.database.toTelegramEntity
 import com.unshoo.pixelmusic.data.database.toTelegramEntityWithThread
 import com.unshoo.pixelmusic.data.database.TelegramTopicEntity
 import com.unshoo.pixelmusic.data.model.Album
-import com.unshoo.pixelmusic.data.model.combineLibraryAlbums
 import com.unshoo.pixelmusic.data.model.Artist
 import com.unshoo.pixelmusic.data.model.Genre
 import com.unshoo.pixelmusic.data.model.Lyrics
@@ -912,11 +911,11 @@ class MusicRepositoryImpl @Inject constructor(
     override fun searchAlbums(query: String, minTracks: Int): Flow<List<Album>> {
         if (query.isBlank()) return flowOf(emptyList())
         return musicDao.searchAlbums(query, emptyList(), false, minTracks).map { entities ->
-            val strict = entities.map { it.toAlbum() }.combineLibraryAlbums()
+            val strict = entities.map { it.toAlbum() }
             if (strict.isNotEmpty() || query.trim().length < 2) {
                 strict
             } else {
-                runCatching { getAllAlbumsOnce(minTracks = minTracks).combineLibraryAlbums() }
+                runCatching { getAllAlbumsOnce(minTracks = minTracks) }
                     .getOrDefault(emptyList())
                     .mapNotNull { album ->
                         val score = com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(
@@ -937,13 +936,11 @@ class MusicRepositoryImpl @Inject constructor(
         if (query.isBlank()) return flowOf(emptyList())
         return musicDao.searchArtists(query, emptyList(), false).map { entities ->
             val strict = entities.map { it.toArtist() }
-                .combineSearchArtists()
             if (strict.isNotEmpty() || query.trim().length < 2) {
                 strict
             } else {
                 runCatching { getAllArtistsOnce() }
                     .getOrDefault(emptyList())
-                    .combineSearchArtists()
                     .mapNotNull { artist ->
                         val score = com.unshoo.pixelmusic.utils.FuzzySearchMatcher.scoreFields(
                             query,
@@ -957,30 +954,6 @@ class MusicRepositoryImpl @Inject constructor(
             }
         }.flowOn(Dispatchers.IO)
     }
-
-    private fun List<Artist>.combineSearchArtists(): List<Artist> =
-        groupBy { artist ->
-            artist.name
-                .replace(Regex("\\s*-\\s*topic$", RegexOption.IGNORE_CASE), "")
-                .trim()
-                .lowercase()
-                .ifEmpty { artist.id.toString() }
-        }.values.map { variants ->
-            if (variants.size == 1) {
-                variants.single()
-            } else {
-                val representative = variants.maxWith(
-                    compareBy<Artist> { !it.channelId.isNullOrBlank() }
-                        .thenBy { !it.imageUrl.isNullOrBlank() }
-                        .thenBy { it.songCount }
-                )
-                representative.copy(
-                    imageUrl = representative.imageUrl ?: variants.firstNotNullOfOrNull { it.imageUrl },
-                    channelId = representative.channelId ?: variants.firstNotNullOfOrNull { it.channelId },
-                    songCount = variants.maxOf { it.songCount },
-                )
-            }
-        }
 
     override suspend fun searchPlaylists(query: String): List<Playlist> {
         if (query.isBlank()) return emptyList()
@@ -1804,8 +1777,8 @@ class MusicRepositoryImpl @Inject constructor(
         return lyricsRepository.searchRemoteByQuery(title, artist)
     }
 
-    override suspend fun updateLyrics(songId: Long, lyrics: String) {
-        lyricsRepository.updateLyrics(songId, lyrics)
+    override suspend fun updateLyrics(songId: Long, lyrics: String, provider: String?) {
+        lyricsRepository.updateLyrics(songId, lyrics, provider)
     }
 
     override suspend fun resetLyrics(songId: Long) {

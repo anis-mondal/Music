@@ -4,7 +4,6 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.unshoo.pixelmusic.data.model.Album
-import com.unshoo.pixelmusic.data.model.combineLibraryAlbums
 import com.unshoo.pixelmusic.data.model.Artist
 import com.unshoo.pixelmusic.data.model.Genre
 import com.unshoo.pixelmusic.data.model.MusicFolder
@@ -157,8 +156,18 @@ class LibraryStateHolder @Inject constructor(
             musicRepository.getPaginatedSongs(sortOption, filter)
         }.flowOn(Dispatchers.IO)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     val albumsPagingFlow: Flow<androidx.paging.PagingData<Album>> =
-        albums.map { androidx.paging.PagingData.from(it) }
+        combine(
+            _currentAlbumSortOption,
+            effectiveStorageFilter,
+            userPreferencesRepository.minTracksPerAlbumFlow,
+        ) { sort, filter, minTracks ->
+            Triple(sort, filter, minTracks)
+        }.distinctUntilChanged()
+        .flatMapLatest { (sortOption, filter, minTracks) ->
+            musicRepository.getPaginatedAlbums(sortOption, filter, minTracks)
+        }.flowOn(Dispatchers.IO)
 
     val recommendedAlbums = combine(recommendations, effectiveStorageFilter, userPreferencesRepository.likedAlbumIdsFlow) { albums, filter, liked ->
         if (filter in setOf(StorageFilter.ALL, StorageFilter.ONLINE, StorageFilter.YOUTUBE)) {
@@ -317,11 +326,9 @@ class LibraryStateHolder @Inject constructor(
                 filter to minTracks
             }.flatMapLatest { (filter, minTracks) ->
                 musicRepository.getAlbums(filter, minTracks)
-            }.map { it.combineLibraryAlbums() }
-                .combine(_currentAlbumSortOption) { albums, sort ->
-                    sortAlbumsList(albums, sort).toImmutableList()
-                }.conflate().collect { albums ->
-                _albums.value = albums
+            }.conflate().collect { albums ->
+                val sortedAlbums = sortAlbumsList(albums, _currentAlbumSortOption.value).toImmutableList()
+                _albums.value = sortedAlbums
                 _isLoadingCategories.value = false
             }
         }
@@ -402,6 +409,10 @@ class LibraryStateHolder @Inject constructor(
             }
             _currentAlbumSortOption.value = sortOption
 
+            val sorted = withContext(Dispatchers.Default) {
+                sortAlbumsList(_albums.value, sortOption).toImmutableList()
+            }
+            _albums.value = sorted
         }
     }
 

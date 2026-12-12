@@ -1,9 +1,5 @@
 package com.unshoo.pixelmusic.presentation.viewmodel
 
-import com.unshoo.pixelmusic.data.model.combineAlbumTracks
-import com.unshoo.pixelmusic.data.repository.observeLibraryAlbumTracks
-import com.unshoo.pixelmusic.utils.OfflineAudioResolver
-
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.net.Uri
@@ -827,7 +823,7 @@ class PlayerViewModel @Inject constructor(
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
-            initialValue = LyricsSourcePreference.EMBEDDED_FIRST
+            initialValue = LyricsSourcePreference.API_FIRST
         )
 
     val immersiveLyricsEnabled: StateFlow<Boolean> = userPreferencesRepository.immersiveLyricsEnabledFlow
@@ -1395,7 +1391,7 @@ class PlayerViewModel @Inject constructor(
                         val hasUnresolved = currentQueue.any { it.artistId == -1L && songsMap.containsKey(it.id) }
                         if (hasUnresolved) {
                             val updatedQueue: List<Song> = currentQueue.map { song ->
-                                songsMap[song.id]?.withMissingTrackMetadata(song) ?: song
+                                songsMap[song.id] ?: song
                             }
                             _playerUiState.update { it.copy(currentPlaybackQueue = updatedQueue.toPlaybackQueue()) }
                         }
@@ -2068,13 +2064,6 @@ class PlayerViewModel @Inject constructor(
 
     // Daily mix state is now managed by DailyMixStateHolder
     val dailyMixSongs: StateFlow<ImmutableList<Song>> = dailyMixStateHolder.dailyMixSongs
-    internal suspend fun hasOfflineMixAudio(song: Song): Boolean {
-        if (OfflineAudioResolver.hasOfflineAudio(context, song)) return true
-        val fileId = song.telegramFileId?.takeIf { it > 0 } ?: return false
-        val telegram = telegramRepositoryProvider.get()
-        return telegram.isReady() && telegram.isFileCached(fileId)
-    }
-
     val yourMixSongs: StateFlow<ImmutableList<Song>> = dailyMixStateHolder.yourMixSongs
     val isDailyMixUpdating: StateFlow<Boolean> = dailyMixStateHolder.isUpdating
 
@@ -2098,7 +2087,7 @@ class PlayerViewModel @Inject constructor(
 
 
 
-    private fun updateDailyMix() {
+    fun updateDailyMix() {
         // Delegate to DailyMixStateHolder
         dailyMixStateHolder.updateDailyMix(
             favoriteSongIdsFlow = favoriteSongIds
@@ -2192,7 +2181,7 @@ class PlayerViewModel @Inject constructor(
             val allAlbums = libraryStateHolder.albums.value
             if (allAlbums.isNotEmpty()) {
                 val randomAlbum = allAlbums.random()
-                val albumSongs = resolveLibraryAlbumTracks(randomAlbum)
+                val albumSongs = musicRepository.getSongsForAlbum(randomAlbum.id).first()
                 if (albumSongs.isNotEmpty()) {
                     playSongsShuffled(albumSongs, randomAlbum.title, startAtZero = true)
                 }
@@ -4376,11 +4365,7 @@ class PlayerViewModel @Inject constructor(
                     }
                 } else {
                     withContext(Dispatchers.IO) {
-                        if (album.libraryVariantIds.isNotEmpty()) {
-                            musicRepository.observeLibraryAlbumTracks(album.id, album.libraryVariantIds).first()
-                        } else {
-                            musicRepository.getSongsForAlbum(album.id).first()
-                        }
+                        musicRepository.getSongsForAlbum(album.id).first()
                     }
                 }
 
@@ -4601,22 +4586,17 @@ class PlayerViewModel @Inject constructor(
         val libraryMap = allSongsById ?: libraryStateHolder.allSongsById.value
         val queue = _playerUiState.value.currentPlaybackQueue
         val current = playbackStateHolder.stablePlayerState.value.currentSong
-        val queuedSong = queueSongsById?.get(rawId)
-            ?: queueSongsById?.get(bareId)
-            ?: if (queueSongsById == null) queue.find { it.id == rawId || it.id == bareId } else null
-        val itemSong = mediaMapper.resolveSongFromMediaItem(mediaItem)
 
         val resolvedSong =
             libraryMap[rawId]
                 ?: libraryMap[bareId]
-                ?: queuedSong
-                ?: current?.takeIf { it.id == rawId || it.id == bareId }
-                ?: itemSong
+                ?: queueSongsById?.get(rawId)
+                ?: queueSongsById?.get(bareId)
+                ?: (if (queueSongsById == null) queue.find { it.id == rawId || it.id == bareId } else null)
+                ?: (if (current?.id == rawId || current?.id == bareId) current else null)
+                ?: mediaMapper.resolveSongFromMediaItem(mediaItem)
 
-        return resolvedSong?.let {
-            val enriched = it.withMissingTrackMetadata(queuedSong).withMissingTrackMetadata(itemSong)
-            normalizeArtworkForResolvedSong(enriched.withDisplayedMetadata(current), mediaItem)
-        }
+        return resolvedSong?.let { normalizeArtworkForResolvedSong(it.withDisplayedMetadata(current), mediaItem) }
     }
 
     private fun normalizeArtworkForResolvedSong(song: Song, mediaItem: MediaItem): Song {
@@ -4625,7 +4605,7 @@ class PlayerViewModel @Inject constructor(
         // the mini player reload the cover and its colours right after playback started.
         val displayed = playbackStateHolder.stablePlayerState.value.currentSong
         val displayedArt = displayed?.albumArtUriString?.takeIf { it.isNotBlank() }
-        if (displayed != null && displayedArt != null && song.matchesPlaybackTrack(displayed)) {
+        if (displayed != null && displayedArt != null && displayed.id == song.id) {
             return if (song.albumArtUriString != displayedArt) song.copy(albumArtUriString = displayedArt) else song
         }
         val rawMetadataArtwork =
@@ -5401,14 +5381,10 @@ class PlayerViewModel @Inject constructor(
         if (isStaleDisplayedItem(mediaItem.mediaId)) return
         val rawMediaId = mediaItem.mediaId
         val bareMediaId = if (rawMediaId.startsWith("song:")) rawMediaId.removePrefix("song:") else rawMediaId
-        val currentSong = playbackStateHolder.stablePlayerState.value.currentSong
-        val currentSongId = currentSong?.id
+        val currentSongId = playbackStateHolder.stablePlayerState.value.currentSong?.id
         if (currentSongId == rawMediaId || currentSongId == bareMediaId) {
-            val enriched = currentSong.withMissingTrackMetadata(resolveSongFromMediaItem(mediaItem))
             if (_playerUiState.value.preparingSongId == null && !dualPlayerEngine.isTransitionRunning()) {
-                playbackStateHolder.updateStablePlayerState {
-                    it.copy(currentSong = enriched, currentMediaItemIndex = player.currentMediaItemIndex)
-                }
+                playbackStateHolder.updateStablePlayerState { it.copy(currentMediaItemIndex = player.currentMediaItemIndex) }
             }
             return
         }
@@ -7097,7 +7073,7 @@ class PlayerViewModel @Inject constructor(
         val songs = withContext(Dispatchers.IO) {
             buildList {
                 albumsToProcess.forEach { album ->
-                    val albumSongs = resolveLibraryAlbumTracks(album)
+                    val albumSongs = musicRepository.getSongsForAlbum(album.id).first()
                     if (albumSongs.isNotEmpty()) {
                         addAll(sortSongsForAlbumSelection(albumSongs))
                     }
@@ -7110,11 +7086,6 @@ class PlayerViewModel @Inject constructor(
             songs = songs,
             wasTrimmed = wasTrimmed
         )
-    }
-
-    private suspend fun resolveLibraryAlbumTracks(album: Album): List<Song> {
-        val tracks = musicRepository.observeLibraryAlbumTracks(album.id, album.libraryVariantIds).first()
-        return if (album.libraryVariantIds.isEmpty()) tracks else combineAlbumTracks(tracks)
     }
 
     private fun sortSongsForAlbumSelection(songs: List<Song>): List<Song> {
@@ -7656,6 +7627,10 @@ class PlayerViewModel @Inject constructor(
 
     internal suspend fun liveSearchSuggestions(query: String) = searchStateHolder.liveSuggestions(query)
 
+    fun recordSearchSong(query: String, song: Song) {
+        searchStateHolder.recordSearchSong(query, song)
+    }
+
     fun onSearchQuerySubmitted(query: String) {
         searchStateHolder.onSearchQuerySubmitted(query)
     }
@@ -8021,9 +7996,13 @@ class PlayerViewModel @Inject constructor(
     private fun preCacheLyricsForSongs(songs: List<Song>, sourcePref: LyricsSourcePreference) {
         preCacheLyricsJob?.cancel()
         preCacheLyricsJob = viewModelScope.launch(Dispatchers.IO) {
+            // Avoid starting network lookups for every skipped track.
+            kotlinx.coroutines.delay(1500)
             songs.forEach { song ->
                 try {
                     musicRepository.getLyrics(song = song, sourcePreference = sourcePref)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w("PlayerViewModel", "Failed to pre-cache lyrics for song ${song.title}: ${e.message}")
                 }

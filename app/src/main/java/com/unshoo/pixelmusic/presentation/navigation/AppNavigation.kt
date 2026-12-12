@@ -752,10 +752,7 @@ fun AppNavigation(
                 route = Screen.AlbumDetail.route,
                 arguments = listOf(
                     navArgument("albumId") { type = NavType.StringType },
-                    navArgument("libraryAlbumIds") {
-                        type = NavType.StringType
-                        defaultValue = ""
-                    }
+                    navArgument("editions") { type = NavType.StringType; defaultValue = "" }
                 ),
                 enterTransition = { enterTransition() },
                 exitTransition = { exitTransition() },
@@ -767,6 +764,7 @@ fun AppNavigation(
                     ScreenWrapper(navController = navController, playerViewModel = playerViewModel) {
                         AlbumDetailScreen(
                             albumId = albumId,
+                            editions = backStackEntry.arguments?.getString("editions").orEmpty(),
                             navController = navController,
                             playerViewModel = playerViewModel
                         )

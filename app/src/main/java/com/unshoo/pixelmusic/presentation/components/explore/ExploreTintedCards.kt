@@ -33,6 +33,8 @@ import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.ui.res.stringResource
+import com.unshoo.pixelmusic.R
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -54,13 +56,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.unshoo.pixelmusic.R
 import com.unshoo.pixelmusic.presentation.components.PlayingWaveBars
 import com.unshoo.pixelmusic.presentation.components.SmartImage
 import com.unshoo.pixelmusic.presentation.components.SmartImageCompactListTargetSize
@@ -1005,7 +1005,6 @@ fun ExploreArtistCircleRail(
 data class ExploreCommunityCard(
     val header: ExploreCardItem,
     val tracks: List<ExploreCardItem>,
-    val isPlaying: Boolean = false,
 )
 
 @Composable
@@ -1049,18 +1048,19 @@ private fun ExploreCommunityCardView(
         modifier = modifier
             .clip(RoundedCornerShape(27.dp))
             .background(colors.container)
-            .then(
-                if (onCardClick != null) Modifier.bounceClick(scaleDown = 0.98f) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onCardClick()
-                } else Modifier
-            )
             .padding(14.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 12.dp),
+                .padding(bottom = 12.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .then(
+                    if (onCardClick != null) Modifier.bounceClick(scaleDown = 0.98f) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCardClick()
+                    } else Modifier
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1081,12 +1081,10 @@ private fun ExploreCommunityCardView(
                     },
                 contentAlignment = Alignment.Center,
             ) {
+                val action = stringResource(if (card.header.isPlaying) R.string.cd_pause else R.string.cd_play)
                 Icon(
-                    if (card.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = stringResource(
-                        if (card.isPlaying) R.string.explore_pause_community_playlist else R.string.explore_play_community_playlist,
-                        card.header.title
-                    ),
+                    if (card.header.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = "$action ${card.header.title}",
                     tint = colors.container,
                     modifier = Modifier.size(22.dp)
                 )

@@ -143,13 +143,6 @@
     <string name="cd_shuffle_play_album">Shuffle play album</string>
     <string name="album_cover_for">Cover of %1$s</string>
     <string name="album_detail_meta_line">%1$s · %2$s</string>
-    <string name="album_source_switch">Switch album source</string>
-    <string name="album_source_all">All sources</string>
-    <string name="album_source_local">Local</string>
-    <string name="album_source_telegram">Telegram</string>
-    <string name="album_source_youtube">YouTube</string>
-    <string name="explore_play_community_playlist">Play %1$s</string>
-    <string name="explore_pause_community_playlist">Pause %1$s</string>
     <string name="mashup_cd_play_pause">Play/Pause</string>
     <string name="cd_song_cover">Song cover</string>
 
@@ -521,4 +514,7 @@
     <string name="setcat_oem_background_title">Allow background activity</string>
     <string name="setcat_oem_background_subtitle">Your phone stops apps cleared from Recents. Turn on \"High background power consumption\" (or \"Allow background activity\") for this app, and lock it in Recents, so music keeps playing.</string>
     <string name="toast_oem_background_unavailable">Open Settings › Battery › Background power consumption and allow this app</string>
+    <string name="switch_album_edition">Switch album source</string>
+    <string name="album_options_label">Album options</string>
+    <string name="album_remove_saved">Remove saved album</string>
 </resources>

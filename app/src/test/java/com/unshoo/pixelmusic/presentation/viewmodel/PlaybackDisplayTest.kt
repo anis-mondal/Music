@@ -34,26 +34,4 @@ class PlaybackDisplayTest {
         val next = selected.copy(id = "youtube_456", title = "", albumArtUriString = null)
         assertSame(next, next.withDisplayedMetadata(selected))
     }
-
-    @Test fun aFallbackWithADifferentMediaIdKeepsTheSameTracksMetadata() {
-        val original = selected.copy(youtubeId = "abcdefghijk", album = "Original album")
-        val fallback = original.copy(id = "-15000000000000", title = "", artist = "",
-            album = "", albumArtUriString = null, duration = 0)
-        assertEquals(original.copy(id = fallback.id), fallback.withDisplayedMetadata(original))
-    }
-
-    @Test fun aFallbackMatchesTrackUsingYoutubePrefixEvenWithoutExplicitYoutubeId() {
-        val original = selected.copy(id = "youtube_abcdefghijk", youtubeId = null,
-            contentUriString = "youtube://abcdefghijk", album = "Original album")
-        val fallback = original.copy(id = "-15000000000000", youtubeId = "abcdefghijk",
-            title = "Unknown track", artist = "Unknown Artist", album = "",
-            albumArtUriString = null, duration = 0)
-        assertEquals(original.copy(id = fallback.id, youtubeId = "abcdefghijk"), fallback.withDisplayedMetadata(original))
-    }
-
-    @Test fun aPartialLibraryRowCanUseTheQueuedTracksArtworkBeforePlaybackStarts() {
-        val partial = selected.copy(title = "Unknown track", artist = "Unknown Artist",
-            albumArtUriString = null, duration = 0)
-        assertEquals(selected, partial.withMissingTrackMetadata(selected))
-    }
 }

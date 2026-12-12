@@ -54,8 +54,7 @@ class MediaMapper @Inject constructor(
                 .orEmpty()
         val id = bareMediaId
 
-        val resolvedYoutubeId = extras?.getString(MediaItemBuilder.EXTERNAL_EXTRA_YOUTUBE_ID)
-            ?.takeIf { it.isNotBlank() } ?: if (id.startsWith("youtube_")) {
+        val resolvedYoutubeId = if (id.startsWith("youtube_")) {
             id.removePrefix("youtube_")
         } else if (contentUri.startsWith("youtube://")) {
             val yId = contentUri.removePrefix("youtube://")

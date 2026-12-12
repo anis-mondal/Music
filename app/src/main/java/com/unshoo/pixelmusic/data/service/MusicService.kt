@@ -211,6 +211,8 @@ class MusicService : MediaLibraryService() {
     private var keepPlayingInBackground = true
     private var isManualShuffleEnabled = false
     private var persistentShuffleEnabled = false
+    // Holds the previous main-thread UncaughtExceptionHandler so we can restore it in onDestroy.
+    private var previousMainThreadExceptionHandler: Thread.UncaughtExceptionHandler? = null
     // --- Counted Play State ---
     private var countedPlayActive = false
     private var countedPlayTarget = 0
@@ -233,10 +235,9 @@ class MusicService : MediaLibraryService() {
     private var castSessionPlayer: CastSessionPlayer? = null
     private val playbackNavigationHistory = PlaybackNavigationHistory()
     private var playbackSnapshotPersistJob: Job? = null
-    private var playbackSnapshotRestoreJob: Job? = null
-    private var restoredActivePlaybackAtMs: Long? = null
     private var telemetryJob: Job? = null
     private var telemetryWatchdogJob: Job? = null
+    private var streamContinuityWatchdogJob: Job? = null
     private var isRestoringPlaybackSnapshot = false
     private var isPlaybackUnloadInProgress = false
     private val audioManager by lazy {
@@ -290,7 +291,6 @@ class MusicService : MediaLibraryService() {
          * is treated as stalled and force-recovered (re-resolve + prepare + play), never paused.
          */
         private const val STREAM_STALL_THRESHOLD_MS = 9_000L
-        private const val PLAYBACK_CHECKPOINT_INTERVAL_MS = 30_000L
         private val pendingMediaButtonForegroundStarts = AtomicInteger(0)
 
         private const val APP_PACKAGE_PREFIX = "com.unshoo.pixelmusic"
@@ -481,6 +481,48 @@ class MusicService : MediaLibraryService() {
             Timber.tag(TAG).w(e, "Failed to self-start service")
         }
 
+        // Media3's Cast SDK callback path (MediaSessionImpl$$ExternalSyntheticLambda â†’
+        // Util.postOrRun â†’ MediaNotificationManager.updateNotificationInternal) calls
+        // Service.startForeground() directly, bypassing onUpdateNotification() entirely.
+        // Since startForeground() is final we cannot override it. Instead we intercept
+        // ForegroundServiceStartNotAllowedException on the main thread before it reaches
+        // ActivityThread and crashes the process.
+        val existingHandler = Thread.currentThread().uncaughtExceptionHandler
+        previousMainThreadExceptionHandler = existingHandler
+        Thread.currentThread().setUncaughtExceptionHandler { thread, throwable ->
+            fun isStartForegroundIssue(t: Throwable?): Boolean {
+                if (t == null) return false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (t is ForegroundServiceStartNotAllowedException || t is BackgroundServiceStartNotAllowedException)
+                ) return true
+                if (Build.VERSION.SDK_INT >= 34 && t.javaClass.name == "android.app.MissingForegroundServiceTypeException") return true
+                if (t is IllegalStateException) {
+                    val msg = t.message.orEmpty()
+                    val hasStartForegroundFrame = t.stackTrace.any { it.methodName == "startForeground" }
+                    if (hasStartForegroundFrame || msg.contains("startForeground", ignoreCase = true)) {
+                        return true
+                    }
+                }
+                return isStartForegroundIssue(t.cause)
+            }
+
+            if (isStartForegroundIssue(throwable)) {
+                Timber.tag(TAG).w(throwable, "Foreground promotion rejected by Android runtime; gracefully detaching foreground state")
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(false)
+                    }
+                } catch (detachErr: Throwable) {
+                    Timber.tag(TAG).w(detachErr, "Failed to detach foreground state after startForeground restriction")
+                }
+            } else {
+                existingHandler?.uncaughtException(thread, throwable)
+            }
+        }
+
         // A MEDIA_BUTTON broadcast starts the 5-second foreground-service timeout
         // BEFORE MusicService is created. Promote to foreground before super.onCreate()
         // â€” Hilt injection plus MediaLibraryService.onCreate() can otherwise consume
@@ -531,7 +573,6 @@ class MusicService : MediaLibraryService() {
 
         // Self-healing supervisor for history/telemetry.
         startTelemetryWatchdog()
-        startStreamContinuityWatchdog()
 
         // BUGFIX (was: all on main thread, in onCreate): the calls below
         // â€” `AutoQueueManager.attach`, `QueuePreloadManager.attach`,
@@ -1050,8 +1091,7 @@ class MusicService : MediaLibraryService() {
              */
             override fun onPlaybackResumption(
                 mediaSession: MediaSession,
-                controller: MediaSession.ControllerInfo,
-                isForPlayback: Boolean
+                controller: MediaSession.ControllerInfo
             ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
                 return serviceScope.future {
                     val player = mediaSession.player
@@ -1063,19 +1103,6 @@ class MusicService : MediaLibraryService() {
                             index,
                             player.currentPosition.coerceAtLeast(0L)
                         )
-                    }
-                    val saved = readPlaybackSnapshot()
-                    if (saved != null) {
-                        val items = restoreSnapshotItems(saved)
-                        if (items.isNotEmpty()) {
-                            if (isForPlayback) applyPlaybackSnapshotModes(player, saved)
-                            grantArtworkUriPermissions(controller.packageName, items)
-                            return@future MediaSession.MediaItemsWithStartPosition(
-                                items.toMutableList(),
-                                saved.resolveCurrentIndex(items.map { it.mediaId }),
-                                saved.currentPositionMs.coerceAtLeast(0L)
-                            )
-                        }
                     }
                     val recents = carLibraryTree.songsOf(CarLibraryTree.CONTEXT_RECENTS, null)
                     val items = recents
@@ -1231,7 +1258,7 @@ class MusicService : MediaLibraryService() {
             it.setSmallIcon(R.drawable.monochrome_player)
         }
         setMediaNotificationProvider(localOnlyProvider)
-        playbackSnapshotRestoreJob = serviceScope.launch {
+        serviceScope.launch {
             restorePlaybackQueueSnapshotIfNeeded()
             mediaSession?.let { refreshMediaSessionUi(it) }
             requestWidgetFullUpdate(force = true)
@@ -1416,6 +1443,16 @@ class MusicService : MediaLibraryService() {
             )
         } catch (e: Exception) {
             Timber.tag(TAG).w(e, "Failed to promote service to foreground for external command")
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(false)
+                }
+            } catch (detachErr: Throwable) {
+                Timber.tag(TAG).w(detachErr, "Failed to detach foreground after failed external command promotion")
+            }
         }
     }
 
@@ -1433,7 +1470,6 @@ class MusicService : MediaLibraryService() {
         val forcedForegroundStart =
             intent?.getBooleanExtra(EXTRA_FORCE_FOREGROUND_ON_START, false) == true
         val isMediaButtonIntent = intent?.action == Intent.ACTION_MEDIA_BUTTON
-        val isWidgetPlayPause = intent?.action == PlayerActions.PLAY_PAUSE
         val needsTemporaryForeground = forcedForegroundStart ||
             pendingMediaButtonForegroundStart ||
             (isMediaButtonIntent &&
@@ -1458,19 +1494,11 @@ class MusicService : MediaLibraryService() {
             val player = mediaSession?.player ?: engine.masterPlayer
             when (action) {
                 PlayerActions.PLAY_PAUSE -> {
-                    serviceScope.launch {
-                        playbackSnapshotRestoreJob?.join()
-                        val activePlayer = mediaSession?.player ?: engine.masterPlayer
-                        if (activePlayer.playWhenReady) {
-                            activePlayer.pause()
-                        } else if (activePlayer.mediaItemCount > 0) {
-                            resumeLoadedPlayback(activePlayer)
-                        } else if (needsTemporaryForeground || startedTemporaryForegroundInOnCreate) {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelfResult(startId)
-                        }
-                        requestWidgetFullUpdate(force = true)
+                    if (player.playbackState == Player.STATE_IDLE) {
+                        player.prepare()
                     }
+                    player.playWhenReady = !player.playWhenReady
+                    requestWidgetFullUpdate(force = true)
                 }
                 PlayerActions.NEXT -> {
                     player.seekToNext()
@@ -1541,31 +1569,6 @@ class MusicService : MediaLibraryService() {
             }
         }
         val startCommandResult = super.onStartCommand(intent, flags, startId)
-        if (intent == null) {
-            serviceScope.launch {
-                playbackSnapshotRestoreJob?.join()
-                val hadRecentPlayback = restoredActivePlaybackAtMs?.let { savedAt ->
-                    System.currentTimeMillis() - savedAt in 0L..RESUME_AFTER_KILL_WINDOW_MS
-                } == true
-                restoredActivePlaybackAtMs = null
-                val wasPlayingInRecents = consumeResumeAfterKill()
-                if ((wasPlayingInRecents || hadRecentPlayback) && userPreferencesRepository.keepPlayingInBackgroundFlow.first()) {
-                    val player = engine.masterPlayer
-                    if (player.mediaItemCount > 0 && !player.playWhenReady) {
-                        startTemporaryForegroundForCommand()
-                        resumeLoadedPlayback(player)
-                    }
-                }
-            }
-        }
-        if (isMediaButtonIntent && (needsTemporaryForeground || startedTemporaryForegroundInOnCreate)) {
-            serviceScope.launch {
-                delay(5_000)
-                if (mediaSession?.player?.mediaItemCount == 0 && stopSelfResult(startId)) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                }
-            }
-        }
         if (needsTemporaryForeground) {
             val player = mediaSession?.player
             val hasValidMediaItem = player?.currentMediaItem != null || (player?.mediaItemCount ?: 0) > 0
@@ -1574,7 +1577,7 @@ class MusicService : MediaLibraryService() {
                     it.playbackState != Player.STATE_IDLE &&
                     it.playbackState != Player.STATE_ENDED
             } == true
-            if (!isActivelyPlaying && !hasValidMediaItem && !isMediaButtonIntent && !isWidgetPlayPause) {
+            if (!isActivelyPlaying && !hasValidMediaItem) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelfResult(startId)
             } else if (!isActivelyPlaying && hasValidMediaItem) {
@@ -1832,45 +1835,6 @@ class MusicService : MediaLibraryService() {
         }
     }
 
-    private fun resumeLoadedPlayback(player: Player) {
-        if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
-        if (player.playbackState == Player.STATE_IDLE) player.prepare()
-        player.play()
-    }
-
-    private fun startStreamContinuityWatchdog() {
-        serviceScope.launch {
-            val watchdog = PlaybackContinuityWatchdog(STREAM_STALL_THRESHOLD_MS)
-            var lastCheckpointAt = SystemClock.elapsedRealtime()
-            while (isActive) {
-                delay(STREAM_CONTINUITY_WATCHDOG_INTERVAL_MS)
-                val player = engine.masterPlayer
-                val item = player.currentMediaItem
-                val shouldWatch = item != null && player.playWhenReady &&
-                    player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
-                    (player.isPlaying || player.playbackState == Player.STATE_BUFFERING) &&
-                    player.playerError == null && !engine.isFocusLossPaused &&
-                    !engine.isTransitionRunning() && castPlayback?.active != true
-                val position = player.currentPosition.coerceAtLeast(0L)
-                val now = SystemClock.elapsedRealtime()
-                if (player.isPlaying && castPlayback?.active != true && now - lastCheckpointAt >= PLAYBACK_CHECKPOINT_INTERVAL_MS) {
-                    lastCheckpointAt = now
-                    schedulePlaybackSnapshotPersist(immediate = true)
-                }
-                if (watchdog.shouldRecover(item?.mediaId, position, now, shouldWatch)) {
-                    Timber.tag(TAG).w("Playback stalled at %d ms; rebuilding the current source", position)
-                    val index = player.currentMediaItemIndex
-                    val currentItem = item ?: continue
-                    val retryItem = engine.resetStalledPlaybackSource(currentItem)
-                    player.stop()
-                    if (retryItem !== currentItem) player.replaceMediaItem(index, retryItem)
-                    player.seekTo(index, position)
-                    resumeLoadedPlayback(player)
-                }
-            }
-        }
-    }
-
     private val playerListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             if (isServiceDestroyed || castPlayback?.active == true) return
@@ -1976,7 +1940,7 @@ class MusicService : MediaLibraryService() {
             }
             requestWidgetFullUpdate(force = true)
             mediaSession?.let { refreshMediaSessionUi(it) }
-            schedulePlaybackSnapshotPersist(immediate = !playWhenReady)
+            schedulePlaybackSnapshotPersist()
         }
 
         override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
@@ -2703,14 +2667,20 @@ class MusicService : MediaLibraryService() {
         LanCastSource.stop(this)
     }
 
+    private fun Player.hasForegroundPlaybackIntent(): Boolean {
+        return playWhenReady &&
+            mediaItemCount > 0 &&
+            playbackState != Player.STATE_IDLE &&
+            playbackState != Player.STATE_ENDED
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         val session = mediaSession
         val activePlayer = session?.player ?: engine.masterPlayer
-        val isPlaybackActive = activePlayer.mediaItemCount > 0 &&
-            activePlayer.playbackState != Player.STATE_ENDED &&
-            (activePlayer.playWhenReady || engine.isFocusLossPaused)
+        val hasMediaItems = activePlayer.mediaItemCount > 0 || engine.masterPlayer.currentMediaItem != null
+        val isPlaybackActive = activePlayer.playWhenReady || activePlayer.isPlaying || isPlaybackOngoing()
 
-        if (keepPlayingInBackground && isPlaybackActive) {
+        if (keepPlayingInBackground && (hasMediaItems || isPlaybackActive || session != null)) {
             Timber.tag(TAG).i(
                 "Task removed with keepPlayingInBackground=true. Preserving service and playback."
             )
@@ -2734,6 +2704,7 @@ class MusicService : MediaLibraryService() {
             return
         }
 
+        Timber.tag(TAG).d("Task removed and keepPlayingInBackground is false. Stopping playback and unloading.")
         stopPlaybackAndUnload(reason = "task_removed", preservePlaybackSnapshot = true)
     }
 
@@ -2779,6 +2750,8 @@ class MusicService : MediaLibraryService() {
         engine.release()
         controller.release()
         serviceScope.cancel()
+        Thread.currentThread().setUncaughtExceptionHandler(previousMainThreadExceptionHandler)
+        previousMainThreadExceptionHandler = null
         super.onDestroy()
     }
 
@@ -3124,43 +3097,21 @@ class MusicService : MediaLibraryService() {
         return System.currentTimeMillis() - markedAt in 0L..RESUME_AFTER_KILL_WINDOW_MS
     }
 
-    private suspend fun readPlaybackSnapshot(): PlaybackQueueSnapshot? =
-        withContext(Dispatchers.IO) {
-            try {
-                userPreferencesRepository.getPlaybackQueueSnapshotOnce()
-            } catch (e: java.io.IOException) {
-                Timber.tag(TAG).w(e, "Could not read the saved playback queue")
-                null
-            }
-        }
-
-    private suspend fun restoreSnapshotItems(snapshot: PlaybackQueueSnapshot): List<MediaItem> =
-        withContext(Dispatchers.IO) {
-            repairHashedYoutubeUris(snapshot.items).mapNotNull(::buildMediaItemFromSnapshot)
-        }
-
-    private fun applyPlaybackSnapshotModes(player: Player, snapshot: PlaybackQueueSnapshot) {
-        player.repeatMode = when (snapshot.repeatMode) {
-            Player.REPEAT_MODE_ONE, Player.REPEAT_MODE_ALL -> snapshot.repeatMode
-            else -> Player.REPEAT_MODE_OFF
-        }
-        player.shuffleModeEnabled = snapshot.shuffleEnabled
-        isManualShuffleEnabled = snapshot.shuffleEnabled
-    }
-
     private suspend fun restorePlaybackQueueSnapshotIfNeeded() {
         val alreadyHasQueue = withContext(Dispatchers.Main.immediate) {
             engine.masterPlayer.mediaItemCount > 0
         }
         if (alreadyHasQueue) return
 
-        val snapshot = readPlaybackSnapshot() ?: return
+        val snapshot = runCatching {
+            userPreferencesRepository.getPlaybackQueueSnapshotOnce()
+        }.getOrNull() ?: return
 
         if (snapshot.items.isEmpty()) {
             return
         }
 
-        val restoredItems = restoreSnapshotItems(snapshot)
+        val restoredItems = repairHashedYoutubeUris(snapshot.items).mapNotNull(::buildMediaItemFromSnapshot)
         if (restoredItems.isEmpty()) {
             return
         }
@@ -3185,6 +3136,13 @@ class MusicService : MediaLibraryService() {
                 return@withContext
             }
 
+            val safeRepeatMode = when (snapshot.repeatMode) {
+                Player.REPEAT_MODE_OFF,
+                Player.REPEAT_MODE_ONE,
+                Player.REPEAT_MODE_ALL -> snapshot.repeatMode
+                else -> Player.REPEAT_MODE_OFF
+            }
+
             isRestoringPlaybackSnapshot = true
             try {
                 // Restore entire queue preserving preceding history, starting at targetIndex
@@ -3193,15 +3151,27 @@ class MusicService : MediaLibraryService() {
                     targetIndex,
                     snapshot.currentPositionMs.coerceAtLeast(0L)
                 )
-                applyPlaybackSnapshotModes(player, snapshot)
+                player.repeatMode = safeRepeatMode
+                player.shuffleModeEnabled = snapshot.shuffleEnabled
+                isManualShuffleEnabled = snapshot.shuffleEnabled
                 // Paused restore: do NOT call player.prepare()!
                 // setMediaItems() alone creates the timeline and populates currentMediaItem.
                 // Delaying prepare() until playback is actually requested avoids loading
                 // unresolved cloud streams in the background on cold start.
                 player.playWhenReady = false
-                restoredActivePlaybackAtMs = snapshot.savedAtEpochMs.takeIf { snapshot.playWhenReady }
             } finally {
                 isRestoringPlaybackSnapshot = false
+            }
+        }
+
+        if (consumeResumeAfterKill()) {
+            withContext(Dispatchers.Main.immediate) {
+                val player = engine.masterPlayer
+                if (player.mediaItemCount > 0) {
+                    Timber.tag(TAG).i("Resuming playback after the process was killed from Recents")
+                    player.prepare()
+                    player.playWhenReady = true
+                }
             }
         }
 
@@ -3927,8 +3897,22 @@ class MusicService : MediaLibraryService() {
     }
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val playWhenReady = session.player.playWhenReady
+        val playbackState = session.player.playbackState
+        val isFocusPaused = engine.isFocusLossPaused
+
+        // Android 12+ (API 31+): Keep foreground when actively playing OR when transiently paused
+        // by audio focus (e.g. phone call), or when keepPlayingInBackground is active with a queue.
+        val shouldStartInForeground = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            startInForegroundRequired && (playWhenReady || isFocusPaused || (keepPlayingInBackground && session.player.mediaItemCount > 0))
+                    && playbackState != Player.STATE_IDLE
+                    && playbackState != Player.STATE_ENDED
+        } else {
+            startInForegroundRequired
+        }
+
         try {
-            super.onUpdateNotification(session, startInForegroundRequired)
+            super.onUpdateNotification(session, shouldStartInForeground)
         } catch (e: Exception) {
             Timber.tag(TAG).w(e, "onUpdateNotification suppressed: ${e.message}")
         }

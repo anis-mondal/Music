@@ -6,6 +6,10 @@ import kotlinx.parcelize.Parcelize
 
 @Immutable
 @Parcelize
+data class AlbumEdition(val id: Long, val source: Int, val songCount: Int) : Parcelable
+
+@Immutable
+@Parcelize
 data class Album(
     val id: Long, // MediaStore.Audio.Albums._ID
     val title: String,
@@ -15,7 +19,7 @@ data class Album(
     val albumArtUriString: String?,
     val songCount: Int,
     val albumArtist: String? = null,
-    val libraryVariantIds: List<Long> = emptyList()
+    val editions: List<AlbumEdition> = emptyList()
 ) : Parcelable {
     companion object {
         fun empty() = Album(
