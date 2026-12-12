@@ -750,7 +750,13 @@ fun AppNavigation(
 
             composable(
                 route = Screen.AlbumDetail.route,
-                arguments = listOf(navArgument("albumId") { type = NavType.StringType }),
+                arguments = listOf(
+                    navArgument("albumId") { type = NavType.StringType },
+                    navArgument("libraryAlbumIds") {
+                        type = NavType.StringType
+                        defaultValue = ""
+                    }
+                ),
                 enterTransition = { enterTransition() },
                 exitTransition = { exitTransition() },
                 popEnterTransition = { popEnterTransition() },

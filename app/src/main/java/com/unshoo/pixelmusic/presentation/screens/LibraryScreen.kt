@@ -772,6 +772,9 @@ fun LibraryScreen(
     val currentTab = tabTitles.getOrNull(currentTabIndex)?.toLibraryTabIdOrNull() ?: currentTabId
     val isOfflineLibraryTab = currentTab == LibraryTabId.CACHED || currentTab == LibraryTabId.DOWNLOADS
     val currentTabTitle = currentTab.getDisplayTitle()
+    LaunchedEffect(currentTab, playerViewModel) {
+        if (currentTab == LibraryTabId.ALBUMS) playerViewModel.loadAlbumsIfNeeded()
+    }
 
     val onRefresh: () -> Unit = remember(scope, playerViewModel, libraryViewModel, currentTab) {
         {
@@ -1552,10 +1555,10 @@ fun LibraryScreen(
                                         val recommendedAlbums by libraryViewModel.recommendedAlbums
                                             .collectAsStateWithLifecycle(initialValue = emptyList())
 
-                                        val stableOnAlbumClick: (Long) -> Unit = remember(navController) {
-                                            { albumId: Long ->
+                                        val stableOnAlbumClick: (Album) -> Unit = remember(navController) {
+                                            { album ->
                                                 navController.navigateSafelyReplacing(
-                                                    route = Screen.AlbumDetail.createRoute(albumId),
+                                                    route = Screen.AlbumDetail.createLibraryRoute(album.id, album.libraryVariantIds),
                                                     patternToPop = Screen.AlbumDetail.route
                                                 )
                                             }

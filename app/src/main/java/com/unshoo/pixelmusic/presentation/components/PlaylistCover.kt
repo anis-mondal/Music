@@ -29,6 +29,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.platform.LocalContext
+import coil.request.ImageRequest
 import com.unshoo.pixelmusic.data.model.Playlist
 import com.unshoo.pixelmusic.data.model.PlaylistShapeType
 import com.unshoo.pixelmusic.data.model.Song
@@ -79,18 +83,10 @@ fun PlaylistCover(
         Modifier.graphicsLayer(scaleX = s, scaleY = s)
     } else Modifier
 
-    val rawCoverUri = playlist.coverImageUri
-        ?.takeIf { it.isNotBlank() && it != "__REMOVED__" }
-    val localCoverExists = remember(rawCoverUri) {
-        if (rawCoverUri != null && rawCoverUri.startsWith("/")) {
-            val file = java.io.File(rawCoverUri)
-            file.exists() && file.length() > 0L
-        } else {
-            true
-        }
+    val rawCoverUri = playlist.coverImageUri?.takeIf { it.isNotBlank() && it != "__REMOVED__" }
+    var unavailable by remember(playlist.id, rawCoverUri, playlist.coverRevision, playlist.offlineCoverPath) {
+        mutableStateOf(false)
     }
-    val effectiveCoverUri = if (localCoverExists) rawCoverUri else null
-    var imageLoadFailed by remember(effectiveCoverUri) { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -99,14 +95,8 @@ fun PlaylistCover(
             .then(shapeMod)
             .clip(shape)
     ) {
-        if (effectiveCoverUri != null && !imageLoadFailed) {
-            AsyncImage(
-                model = if (effectiveCoverUri.startsWith("/")) java.io.File(effectiveCoverUri) else effectiveCoverUri,
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-                onError = { imageLoadFailed = true }
-            )
+        if (rawCoverUri != null && !unavailable) {
+            PlaylistArtwork(playlist, rawCoverUri, contentDescription = null, onUnavailable = { unavailable = true })
         } else if (playlist.coverColorArgb != null) {
             Box(
                 modifier = Modifier
@@ -144,5 +134,71 @@ private fun getIconByName(name: String?): ImageVector? {
         "Piano" -> Icons.Rounded.Piano
         "Queue" -> Icons.AutoMirrored.Rounded.QueueMusic
         else -> Icons.Rounded.MusicNote
+    }
+}
+
+@Composable
+internal fun PlaylistArtwork(
+    playlist: Playlist,
+    uri: String,
+    contentDescription: String?,
+    alpha: Float = 1f,
+    onState: ((AsyncImagePainter.State) -> Unit)? = null,
+    onUnavailable: () -> Unit = {}
+) {
+    // Only the request changes on sync. Keep the last decoded frame until its replacement succeeds.
+    var previous by remember(playlist.id) { mutableStateOf<Painter?>(null) }
+    var offline by remember(playlist.id, uri, playlist.coverRevision, playlist.offlineCoverPath) {
+        mutableStateOf(false)
+    }
+    val fallback = playlist.offlineCoverPath?.takeIf { it.isNotBlank() && it != uri }
+    val source = if (offline && fallback != null) fallback else uri
+    AsyncImage(
+        model = playlistArtworkModel(source, playlist.coverRevision),
+        contentDescription = contentDescription,
+        modifier = Modifier.fillMaxSize(),
+        contentScale = ContentScale.Crop,
+        alpha = alpha,
+        transform = { state ->
+            when (state) {
+                is AsyncImagePainter.State.Loading -> state.copy(painter = previous ?: state.painter)
+                is AsyncImagePainter.State.Error -> state.copy(painter = previous ?: state.painter)
+                else -> state
+            }
+        },
+        onState = { state ->
+            when (state) {
+                is AsyncImagePainter.State.Success -> {
+                    previous = state.painter
+                    onState?.invoke(state)
+                }
+                is AsyncImagePainter.State.Error -> if (previous == null) {
+                    if (!offline && fallback != null) offline = true
+                    else {
+                        onState?.invoke(state)
+                        onUnavailable()
+                    }
+                }
+                else -> Unit
+            }
+        }
+    )
+}
+
+/** A sync can replace the bytes behind a stable, signed URL. Keep the signature intact. */
+@Composable
+private fun playlistArtworkModel(uri: String, revision: Long): Any {
+    val context = LocalContext.current
+    return remember(uri, revision, context) {
+        when {
+            uri.startsWith("/") -> java.io.File(uri)
+            revision == 0L || !uri.startsWith("https://") -> uri
+            else -> ImageRequest.Builder(context)
+                .data(uri)
+                .crossfade(false)
+                .diskCacheKey("$uri#playlist-$revision")
+                .memoryCacheKey("$uri#playlist-$revision")
+                .build()
+        }
     }
 }

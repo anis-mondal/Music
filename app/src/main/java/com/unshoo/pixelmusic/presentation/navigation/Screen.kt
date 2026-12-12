@@ -74,9 +74,12 @@ sealed class Screen(val route: String) {
     object WrappedHub : Screen("wrapped_hub")
     object DJSpace : Screen("dj_space")
     // La ruta base es "album_detail". La ruta completa con el argumento se define en AppNavigation.
-    object AlbumDetail : Screen("album_detail/{albumId}") {
+    object AlbumDetail : Screen("album_detail/{albumId}?libraryAlbumIds={libraryAlbumIds}") {
         fun createRoute(albumId: Long) = "album_detail/$albumId"
         fun createRoute(albumId: String) = "album_detail/$albumId"
+        fun createLibraryRoute(albumId: Long, variantIds: List<Long>): String =
+            if (variantIds.isEmpty()) createRoute(albumId)
+            else "${createRoute(albumId)}?libraryAlbumIds=${variantIds.joinToString(",")}"
     }
 
     object ArtistDetail : Screen("artist_detail/{artistId}") {

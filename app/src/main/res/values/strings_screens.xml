@@ -143,6 +143,13 @@
     <string name="cd_shuffle_play_album">Shuffle play album</string>
     <string name="album_cover_for">Cover of %1$s</string>
     <string name="album_detail_meta_line">%1$s · %2$s</string>
+    <string name="album_source_switch">Switch album source</string>
+    <string name="album_source_all">All sources</string>
+    <string name="album_source_local">Local</string>
+    <string name="album_source_telegram">Telegram</string>
+    <string name="album_source_youtube">YouTube</string>
+    <string name="explore_play_community_playlist">Play %1$s</string>
+    <string name="explore_pause_community_playlist">Pause %1$s</string>
     <string name="mashup_cd_play_pause">Play/Pause</string>
     <string name="cd_song_cover">Song cover</string>
 

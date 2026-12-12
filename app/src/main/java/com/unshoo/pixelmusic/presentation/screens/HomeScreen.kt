@@ -4,6 +4,10 @@
 )
 package com.unshoo.pixelmusic.presentation.screens
 
+import com.unshoo.pixelmusic.utils.OfflineAudioResolver
+import com.unshoo.pixelmusic.data.model.getDeduplicationKey
+import kotlinx.coroutines.flow.first
+
 import com.unshoo.pixelmusic.presentation.navigation.navigateSafely
 import com.unshoo.pixelmusic.presentation.navigation.navigateSafelyReplacing
 
@@ -137,6 +141,7 @@ import com.unshoo.pixelmusic.ui.theme.ExpTitleTypography
 import com.unshoo.pixelmusic.ui.theme.GoogleSansRounded
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -199,10 +204,13 @@ fun HomeScreen(
         }
     }
     val dailyMixSongsRaw by playerViewModel.dailyMixSongs.collectAsStateWithLifecycle()
+    val downloadedIds = if (isEffectivelyOnline) emptySet() else
+        OfflineAudioResolver.downloadedIds.collectAsStateWithLifecycle().value
     val dailyMixSongs by produceState(
         initialValue = if (isEffectivelyOnline) dailyMixSongsRaw else persistentListOf(),
         key1 = dailyMixSongsRaw,
-        key2 = isEffectivelyOnline
+        key2 = isEffectivelyOnline,
+        key3 = downloadedIds
     ) {
         value = if (!isEffectivelyOnline) {
             withContext(Dispatchers.IO) {
@@ -217,11 +225,6 @@ fun HomeScreen(
             dailyMixSongs
         } else {
             (dailyMixSongs + discoverYoutubeSongs).distinctBy { it.id }.toImmutableList()
-        }
-    }
-    LaunchedEffect(isEffectivelyOnline) {
-        if (!isEffectivelyOnline && dailyMixSongs.isEmpty()) {
-            playerViewModel.forceUpdateDailyMix()
         }
     }
     val userName = remember(accountsUiState.userName) {
@@ -256,28 +259,26 @@ fun HomeScreen(
     val usesFallbackHomeMix = remember(curatedYourMixSongs, dailyMixSongs) {
         curatedYourMixSongs.isEmpty() && dailyMixSongs.isEmpty()
     }
-    val allLibrarySongs = if (isEffectivelyOnline) {
-        persistentListOf()
+    val yourMixSongs = if (isEffectivelyOnline) {
+        dailyMixSongsRaw.ifEmpty { curatedYourMixSongs.ifEmpty { homeMixPreviewSongs } }
     } else {
-        playerViewModel.allSongsFlow.collectAsStateWithLifecycle().value
-    }
-    val baseMixSongs = dailyMixSongs.ifEmpty { curatedYourMixSongs.ifEmpty { homeMixPreviewSongs } }
-    val yourMixSongs by produceState(
-        initialValue = if (isEffectivelyOnline) dailyMixSongs else persistentListOf(),
-        baseMixSongs, isEffectivelyOnline, allLibrarySongs
-    ) {
-        value = if (!isEffectivelyOnline) {
-            withContext(Dispatchers.IO) {
-                val offline = baseMixSongs.filter { com.unshoo.pixelmusic.utils.OfflineAudioResolver.hasOfflineAudio(context, it) }
-                // BUGFIX (Local mode stuck on the loader): the mix is built from online picks, so
-                // offline it often filters down to nothing. Fall back to the on-device library.
-                offline.ifEmpty {
-                    allLibrarySongs.filter { it.isLocal }.shuffled(java.util.Random(java.time.LocalDate.now().toEpochDay())).take(30)
-                }.toImmutableList()
+        LaunchedEffect(playerViewModel) { playerViewModel.loadSongsIfNeeded() }
+        val allLibrarySongs by playerViewModel.allSongsFlow.collectAsStateWithLifecycle()
+        produceState<ImmutableList<Song>>(
+            initialValue = persistentListOf(),
+            dailyMixSongsRaw, curatedYourMixSongs, homeMixPreviewSongs, allLibrarySongs, downloadedIds
+        ) {
+            value = withContext(Dispatchers.IO) {
+                val downloadSongs = playerViewModel.observeSongs(downloadedIds.map { "youtube_$it" }).first()
+                val dailySeed = java.time.LocalDate.now().toEpochDay()
+                val libraryByTrack = (allLibrarySongs + downloadSongs).associateBy(Song::getDeduplicationKey)
+                val library = libraryByTrack.values.shuffled(java.util.Random(dailySeed))
+                val mixPicks = (dailyMixSongsRaw.asSequence() + curatedYourMixSongs.asSequence() +
+                    homeMixPreviewSongs.asSequence()).map { libraryByTrack[it.getDeduplicationKey()] ?: it }
+                val candidates = mixPicks + library.asSequence()
+                selectOfflineHomeMix(candidates, playerViewModel::hasOfflineMixAudio).toImmutableList()
             }
-        } else {
-            baseMixSongs
-        }
+        }.value
     }
 
     val recentSongIds = remember(playbackHistory) {
@@ -656,7 +657,11 @@ fun HomeScreen(
                                                     song = yourMixSong,
                                                     isShuffleEnabled = isShuffleEnabled,
                                                      onPlayShuffled = {
-                                                         val songsToUse = quickPicks.ifEmpty { yourMixSongs }
+                                                         val songsToUse = if (isEffectivelyOnline) {
+                                                             quickPicks.ifEmpty { yourMixSongs }
+                                                         } else {
+                                                             yourMixSongs
+                                                         }
                                                          if (songsToUse.isNotEmpty()) {
                                                              playerViewModel.playSongsShuffled(songsToUse, "Your Mix")
                                                          }
@@ -692,10 +697,10 @@ fun HomeScreen(
                                                     height = 400.dp,
                                                     pattern = activePattern,
                                                     onSongClick = { song ->
-                                                        if (usesFallbackHomeMix) {
-                                                            playerViewModel.showAndPlaySongFromLibrary(song, queueName = "Your Mix")
-                                                        } else {
-                                                            playerViewModel.showAndPlaySong(song, yourMixSongs, "Your Mix")
+                                                        when {
+                                                            !isEffectivelyOnline -> playerViewModel.playSongs(yourMixSongs, song, "Your Mix")
+                                                            usesFallbackHomeMix -> playerViewModel.showAndPlaySongFromLibrary(song, queueName = "Your Mix")
+                                                            else -> playerViewModel.showAndPlaySong(song, yourMixSongs, "Your Mix")
                                                         }
                                                     }
                                                 )

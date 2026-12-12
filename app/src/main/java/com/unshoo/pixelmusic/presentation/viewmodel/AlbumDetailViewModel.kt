@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.unshoo.pixelmusic.data.model.Album
 import com.unshoo.pixelmusic.data.model.Song
+import com.unshoo.pixelmusic.data.model.AlbumSongSource
+import com.unshoo.pixelmusic.data.repository.observeLibraryAlbumTracks
 import com.unshoo.pixelmusic.data.repository.MusicRepository // Importar MusicRepository
 import com.unshoo.pixelmusic.data.remote.youtube.toNativeSong
 import unshoo.ianshulyadav.pixelmusic.innertube.YouTube as InnerTubeYouTube
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -54,21 +57,19 @@ class AlbumDetailViewModel @Inject constructor(
     val uiState: StateFlow<AlbumDetailUiState> = _uiState.asStateFlow()
     val isAlbumLiked: StateFlow<Boolean> = _uiState.map { it.isLiked }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    internal val selectedSource = savedStateHandle.getStateFlow("albumSongSource", AlbumSongSource.ALL.name)
+    private val libraryVariantIds = savedStateHandle.get<String>("libraryAlbumIds").orEmpty()
+        .split(',').mapNotNull(String::toLongOrNull).distinct()
+    private var albumLoadJob: Job? = null
+
+    internal fun selectSource(source: AlbumSongSource) {
+        savedStateHandle["albumSongSource"] = source.name
+    }
 
     init {
         val albumIdString: String? = savedStateHandle.get("albumId")
         if (albumIdString != null) {
-            val albumId = albumIdString.toLongOrNull()
-            val mappedBrowseId = albumId?.let {
-                SearchStateHolder.albumIdMap[it] ?: AlbumIdMapper.getBrowseId(context, it)
-            }
-            if (mappedBrowseId != null) {
-                loadOnlineAlbumData(mappedBrowseId)
-            } else if (albumId != null) {
-                loadAlbumData(albumId)
-            } else {
-                loadOnlineAlbumData(albumIdString)
-            }
+            loadAlbum(albumIdString)
             observeLikedState(albumIdString)
         } else {
             _uiState.update { it.copy(error = context.getString(R.string.album_id_not_found), isLoading = false) }
@@ -76,10 +77,7 @@ class AlbumDetailViewModel @Inject constructor(
     }
 
     private fun observeLikedState(albumIdString: String) {
-        val albumId = albumIdString.toLongOrNull()
-        val browseId = albumId?.let {
-            SearchStateHolder.albumIdMap[it] ?: AlbumIdMapper.getBrowseId(context, it)
-        } ?: albumIdString
+        val browseId = remoteBrowseId() ?: albumIdString
 
         viewModelScope.launch {
             userPreferencesRepository.likedAlbumIdsFlow.collect { likedSet ->
@@ -92,7 +90,9 @@ class AlbumDetailViewModel @Inject constructor(
     fun remoteBrowseId(): String? {
         val route: String = savedStateHandle.get("albumId") ?: return null
         val numeric = route.toLongOrNull() ?: return route
-        return SearchStateHolder.albumIdMap[numeric] ?: AlbumIdMapper.getBrowseId(context, numeric)
+        return (listOf(numeric) + libraryVariantIds).firstNotNullOfOrNull {
+            SearchStateHolder.albumIdMap[it] ?: AlbumIdMapper.getBrowseId(context, it)
+        }
     }
 
     fun toggleAlbumLikeStatus(album: Album) {
@@ -130,11 +130,18 @@ class AlbumDetailViewModel @Inject constructor(
     }
 
     private fun loadAlbumData(id: Long) {
-        viewModelScope.launch {
+        albumLoadJob?.cancel()
+        albumLoadJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
             try {
-                val albumDetailsFlow = musicRepository.getAlbumById(id)
-                val albumSongsFlow = musicRepository.getSongsForAlbum(id)
+                val albumDetailsFlow = combine((listOf(id) + libraryVariantIds).distinct().map(musicRepository::getAlbumById)) { variants ->
+                    variants.filterNotNull().let { albums ->
+                        albums.firstOrNull()?.let { first ->
+                            first.copy(albumArtUriString = albums.firstNotNullOfOrNull { it.albumArtUriString })
+                        }
+                    }
+                }
+                val albumSongsFlow = musicRepository.observeLibraryAlbumTracks(id, libraryVariantIds)
 
                     combine(albumDetailsFlow, albumSongsFlow) { album, songs ->
                         if (album != null) {
@@ -168,6 +175,8 @@ class AlbumDetailViewModel @Inject constructor(
                             _uiState.update { newState.copy(isLiked = it.isLiked) }
                         }
 
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -189,18 +198,17 @@ class AlbumDetailViewModel @Inject constructor(
     }
 
     fun retry() {
-        val albumIdString: String? = savedStateHandle.get("albumId")
-        if (albumIdString != null) {
-            val albumId = albumIdString.toLongOrNull()
-            val mappedBrowseId = albumId?.let {
-                SearchStateHolder.albumIdMap[it] ?: AlbumIdMapper.getBrowseId(context, it)
-            }
-            if (mappedBrowseId != null) {
-                loadOnlineAlbumData(mappedBrowseId)
-            } else if (albumId != null) {
-                loadAlbumData(albumId)
-            } else {
-                loadOnlineAlbumData(albumIdString)
+        savedStateHandle.get<String>("albumId")?.let(::loadAlbum)
+    }
+
+    private fun loadAlbum(routeId: String) {
+        val albumId = routeId.toLongOrNull()
+        when {
+            albumId == null -> loadOnlineAlbumData(routeId)
+            libraryVariantIds.isNotEmpty() -> loadAlbumData(albumId)
+            else -> {
+                val browseId = SearchStateHolder.albumIdMap[albumId] ?: AlbumIdMapper.getBrowseId(context, albumId)
+                if (browseId != null) loadOnlineAlbumData(browseId) else loadAlbumData(albumId)
             }
         }
     }

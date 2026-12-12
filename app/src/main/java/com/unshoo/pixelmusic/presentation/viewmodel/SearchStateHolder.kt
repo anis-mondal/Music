@@ -203,12 +203,15 @@ class SearchStateHolder internal constructor(
         val rules = youtubeContentRules.first()
         val result = remoteDataSource.searchYouTubeSuggestions(query).getOrNull()
         LiveSuggestions(
-            queries = result?.queries.orEmpty().filterNot { suggestion ->
-                ContentFilterUtils.matchesFilterKeywords(suggestion, null, filterKeywords = rules.blockedWords)
-            },
+            queries = result?.queries.orEmpty()
+                .filterNot { suggestion ->
+                    ContentFilterUtils.matchesFilterKeywords(suggestion, null, filterKeywords = rules.blockedWords)
+                }
+                .distinctBy { it.trim().lowercase() },
             items = result?.recommendedItems.orEmpty()
                 .filter { rules.allows(it) }
-                .mapNotNull { it.toSearchResultItem() },
+                .mapNotNull { it.toSearchResultItem() }
+                .deduplicateSearchResults(),
         )
     }
 
@@ -237,6 +240,7 @@ class SearchStateHolder internal constructor(
         val tokens: List<String>,
         val rules: SearchContentRules,
         val accountKey: String?,
+        val seenTokens: Set<String> = emptySet(),
     ) {
         val hasMore: Boolean get() = tokens.isNotEmpty()
     }
@@ -328,7 +332,7 @@ class SearchStateHolder internal constructor(
                                     }
                                 }
                                 if (saavnSongs.isNotEmpty()) {
-                                    saavnSongs.map { SearchResultItem.SongItem(it) }
+                                    saavnSongs.map { SearchResultItem.SongItem(it) }.deduplicateSearchResults()
                                 } else {
                                     searchLocalWithFilter(query, currentFilter, isLocalMode = false, pureYtMusic = pureYtMusic, hideVideo = hideVideo)
                                 }
@@ -387,7 +391,7 @@ class SearchStateHolder internal constructor(
                         val page = cachedPage ?: withContext(ioDispatcher) {
                             val result = remoteDataSource.firstPage(query, currentFilter, rules, accountKey)
                             CachedYoutubePage(
-                                result.items.mapNotNull { it.toSearchResultItem() }.toImmutableList(),
+                                result.items.mapNotNull { it.toSearchResultItem() }.deduplicateSearchResults().toImmutableList(),
                                 result.continuations,
                                 result.featuredSongId,
                                 result.sections,
@@ -397,7 +401,14 @@ class SearchStateHolder internal constructor(
                         if (isOnlineSearch && accountKey != remoteDataSource.currentAccountKey()) return@collectLatest
                         val hydratedPage = page.copy(items = applyCachedPlaylistCounts(page.items))
                         if (accountKey == null && hydratedPage.items.isNotEmpty()) youtubePageCache.put(pageKey, hydratedPage)
-                        cursor = SearchCursor(request.requestId, currentFilter, page.continuations, rules, accountKey)
+                        cursor = SearchCursor(
+                            requestId = request.requestId,
+                            filter = currentFilter,
+                            tokens = page.continuations,
+                            rules = rules,
+                            accountKey = accountKey,
+                            seenTokens = page.continuations.toSet(),
+                        )
                         _featuredSearchSongId.value = hydratedPage.featuredSongId
                         _searchSections.value = hydratedPage.sections
                         _searchResults.value = hydratedPage.items
@@ -436,11 +447,12 @@ class SearchStateHolder internal constructor(
             libraryResults
         }
         val shouldFilterVideos = if (filter == SearchFilterType.VIDEOS) false else (pureYtMusic || hideVideo)
-        return if (shouldFilterVideos) {
+        val filtered = if (shouldFilterVideos) {
             results.filterNot { it is SearchResultItem.SongItem && ContentFilterUtils.isVideoSong(it.song) }
         } else {
             results
         }
+        return filtered.deduplicateSearchResults()
     }
 
     private fun YTItem.toSearchResultItem(): SearchResultItem? =
@@ -499,11 +511,10 @@ class SearchStateHolder internal constructor(
 
                 var paging = page
                 val visited = hashSetOf<SearchCursor>()
-                // A page whose items are all filtered out (Pure YT Music on a video shelf) is not
-                // the end of the results: keep following the continuation until something is
-                // rendered or YouTube stops handing out tokens.
-                var emptyPageHops = 0
-                while ((paging.hasMore || emptyPageHops > 0) && visited.add(paging)) {
+                // A page whose items are all filtered out or already present is not necessarily the
+                // end of the results: follow unseen continuation tokens briefly until new items arrive.
+                var redundantPageHops = 0
+                while (paging.hasMore && visited.add(paging)) {
                     val (next, items) = withContext(ioDispatcher) {
                         val next = remoteDataSource.nextPage(paging.tokens, paging.filter, paging.rules, paging.accountKey)
                         next to next.items.mapNotNull { it.toSearchResultItem() }
@@ -511,19 +522,19 @@ class SearchStateHolder internal constructor(
                     if (page.requestId != latestSearchRequestId.get() || cursor !== paging) return@launch
                     if (paging.accountKey != remoteDataSource.currentAccountKey()) return@launch
                     val currentResults = _searchResults.value
-                    val updated = (currentResults + items).distinctBy { it.searchKey() }
-                    emptyPageHops = if (items.isEmpty() && next.continuations.isNotEmpty() && emptyPageHops < 2) {
-                        emptyPageHops + 1
-                    } else {
-                        0
-                    }
-                    paging = paging.copy(tokens = next.continuations)
+                    val updated = (currentResults + items).deduplicateSearchResults()
+                    val unseenTokens = next.continuations.filterNot { it in paging.seenTokens }
+                    paging = paging.copy(
+                        tokens = unseenTokens,
+                        seenTokens = paging.seenTokens + unseenTokens,
+                    )
                     cursor = paging
                     if (updated.size > currentResults.size) {
                         _searchResults.value = updated.toImmutableList()
-                        schedulePlaylistCountHydration(items, page.requestId)
+                        schedulePlaylistCountHydration(updated.drop(currentResults.size), page.requestId)
                         break
                     }
+                    if (++redundantPageHops >= 3) break
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -618,13 +629,6 @@ class SearchStateHolder internal constructor(
                 Timber.d(e, "Playlist song count hydration skipped")
             }
         }
-    }
-
-    private fun SearchResultItem.searchKey(): Pair<String, Any> = when (this) {
-        is SearchResultItem.SongItem -> "song" to song.id
-        is SearchResultItem.ArtistItem -> "artist" to (artist.channelId ?: artist.id)
-        is SearchResultItem.AlbumItem -> "album" to album.id
-        is SearchResultItem.PlaylistItem -> "playlist" to playlist.id
     }
 
     fun updateSearchFilter(filterType: SearchFilterType) {
@@ -744,10 +748,13 @@ class SearchStateHolder internal constructor(
 private fun com.unshoo.pixelmusic.data.remote.saavn.SaavnSong.toPlayableSong(): com.unshoo.pixelmusic.data.model.Song? {
     val streamUrl = SaavnService.selectBestUrl(downloadUrl, "320kbps")
         ?: return null
-    fun clean(text: String?): String = androidx.core.text.HtmlCompat
-        .fromHtml(text.orEmpty(), androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY)
-        .toString()
-        .trim()
+    fun clean(text: String?): String = (
+        runCatching {
+            androidx.core.text.HtmlCompat
+                .fromHtml(text.orEmpty(), androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY)
+                .toString()
+        }.getOrNull() ?: text.orEmpty()
+    ).trim()
     val primary = artists.primary.ifEmpty { artists.all }
     val artistName = clean(primary.joinToString(", ") { it.name }).ifBlank { "Unknown Artist" }
     val art = image.lastOrNull { it.url.isNotBlank() }?.url

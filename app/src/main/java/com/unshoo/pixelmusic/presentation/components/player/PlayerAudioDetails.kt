@@ -8,8 +8,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.SurroundSound
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -20,10 +18,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.unshoo.pixelmusic.R
 import com.unshoo.pixelmusic.utils.AudioMetaUtils
 
 private val ProviderPrefix = Regex("(?i)\\bTido\\s*[•·]?\\s*")
@@ -70,7 +70,11 @@ internal fun PlayerAudioDetailsBadge(
             horizontalArrangement = Arrangement.Center,
         ) {
             if (isDolbyAtmos) {
-                Icon(Icons.Rounded.SurroundSound, contentDescription = null, modifier = Modifier.size(14.dp))
+                Icon(
+                    painter = painterResource(R.drawable.ic_dolby_double_d),
+                    contentDescription = null,
+                    modifier = Modifier.size(width = 20.dp, height = 14.dp)
+                )
                 Spacer(Modifier.width(4.dp))
             }
             Text(

@@ -3,6 +3,7 @@ package com.unshoo.pixelmusic.data.service.player
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.os.Build
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Looper
@@ -321,6 +322,7 @@ class DualPlayerEngine @Inject constructor(
     // Audio Focus Management
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioFocusRetryJob: Job? = null
     private var isFocusLossPause = false
     val isFocusLossPaused: Boolean
         get() = isFocusLossPause
@@ -406,6 +408,8 @@ class DualPlayerEngine @Inject constructor(
                 requestAudioFocus()
                 checkAndRecoverStalePlaybackOnResume()
             } else {
+                audioFocusRetryJob?.cancel()
+                audioFocusRetryJob = null
                 lastPausedAtMs = SystemClock.elapsedRealtime()
                 cancelAudioOffloadFallback()
             }
@@ -860,6 +864,22 @@ class DualPlayerEngine @Inject constructor(
         }
     }
 
+    internal fun resetStalledPlaybackSource(item: MediaItem): MediaItem {
+        val uri = item.localConfiguration?.uri ?: return item
+        if (isLikelyLocalMedia(item)) return item
+        val originalUri = item.mediaMetadata.extras
+            ?.getString(MediaItemBuilder.EXTERNAL_EXTRA_CONTENT_URI)
+            ?.let(Uri::parse)
+        val source = when {
+            originalUri?.scheme in REMOTE_MEDIA_SCHEMES && originalUri?.scheme !in setOf("http", "https") -> originalUri
+            else -> youtubeIdOf(item)?.let { Uri.parse("youtube://$it") }
+        } ?: uri
+        invalidateResolvedUri(uri.toString())
+        if (source == uri) return item
+        invalidateResolvedUri(source.toString())
+        return item.buildUpon().setUri(source).setMimeType(null).setCustomCacheKey(null).build()
+    }
+
     // â”€â”€ Stream expiry / dead-link handling â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /**
@@ -1249,35 +1269,26 @@ class DualPlayerEngine @Inject constructor(
         // entry was reset above and whose crossfade standby was cancelled).
     }
 
-    suspend fun preResolveForPlayback(mediaItems: List<MediaItem>, startIndex: Int): List<MediaItem> {
-        if (mediaItems.isEmpty()) return mediaItems
-        val safeStart = startIndex.coerceIn(0, mediaItems.lastIndex)
-        val result = mediaItems.toMutableList()
-        // CRITICAL PATH ONLY: resolve the tapped track so play can start immediately.
-        // Next/prev are warmed in the background AFTER we return â€” waiting on them
-        // was adding multi-second delay on low connectivity before audio started.
-        result[safeStart] = preResolveForPlayback(result[safeStart])
-
+    fun warmPlaybackNeighbors(mediaItems: List<MediaItem>, startIndex: Int) {
+        if (startIndex !in mediaItems.indices) return
         val warm = buildList {
-            if (safeStart + 1 <= result.lastIndex) add(safeStart + 1)
-            if (safeStart - 1 >= 0) add(safeStart - 1)
+            if (startIndex + 1 <= mediaItems.lastIndex) add(startIndex + 1)
+            if (startIndex - 1 >= 0) add(startIndex - 1)
         }
         for (idx in warm) {
-            val isImmediateNext = (idx == safeStart + 1)
+            val isImmediateNext = (idx == startIndex + 1)
             scope.launch(Dispatchers.IO) {
                 runCatching {
-                    val resolved = preResolveForPlayback(result[idx], isNextInQueue = isImmediateNext)
-                    // Cache only — do not mutate the already-returned list.
+                    val resolved = preResolveForPlayback(mediaItems[idx], isNextInQueue = isImmediateNext)
                     resolved.localConfiguration?.uri?.toString()?.let { u ->
                         if (!LosslessStreamResolver.isLosslessUri(u) && !u.contains("monochrome.st/track/")) {
-                            val key = result[idx].mediaId.removePrefix("youtube_").takeIf { it.isNotBlank() }
+                            val key = mediaItems[idx].mediaId.removePrefix("youtube_").takeIf { it.isNotBlank() }
                             if (u.startsWith("http")) preCacheFirstChunk(u, key)
                         }
                     }
                 }
             }
         }
-        return result
     }
 
     private val preCacheHttpFactory by lazy {
@@ -1568,7 +1579,7 @@ class DualPlayerEngine @Inject constructor(
         resetPreparedWindowState()
     }
 
-    private fun requestAudioFocus() {
+    private fun requestAudioFocus(allowForegroundRetry: Boolean = true) {
         if (audioFocusRequest != null) return
 
         val attributes = android.media.AudioAttributes.Builder()
@@ -1598,6 +1609,18 @@ class DualPlayerEngine @Inject constructor(
             }
             else -> {
                 Timber.tag("TransitionDebug").w("AudioFocus Request Failed: $result")
+                // On Android 15+ Play can arrive just before Media3 promotes the service.
+                if (Build.VERSION.SDK_INT >= 35 && allowForegroundRetry) {
+                    val player = playerA
+                    audioFocusRetryJob?.cancel()
+                    audioFocusRetryJob = scope.launch {
+                        delay(100)
+                        if (playerA === player && player.playWhenReady && !isReleased) {
+                            requestAudioFocus(allowForegroundRetry = false)
+                        }
+                    }
+                    return
+                }
                 if (::playerA.isInitialized) playerA.playWhenReady = false
             }
         }

@@ -179,6 +179,7 @@ import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImagePainter
+import com.unshoo.pixelmusic.presentation.components.PlaylistArtwork
 import com.unshoo.pixelmusic.presentation.components.CollapsibleCommonTopBar
 import com.unshoo.pixelmusic.ui.theme.PixelMusicStatusBarStyle
 import com.unshoo.pixelmusic.ui.theme.LocalPixelMusicDarkTheme
@@ -1681,7 +1682,15 @@ private fun CollapsingPlaylistTopBar(
             .clipToBounds()
     ) {
         if (expandedContentAlpha > 0.01f) {
-            if (!playlistArtUri.isNullOrBlank()) {
+            if (playlist.source == "YOUTUBE" && !playlistArtUri.isNullOrBlank() && playlistArtUri == playlist.coverImageUri) {
+                PlaylistArtwork(
+                    playlist = playlist,
+                    uri = playlistArtUri,
+                    contentDescription = playlist.name,
+                    alpha = expandedContentAlpha,
+                    onState = onHeaderArtworkState
+                )
+            } else if (!playlistArtUri.isNullOrBlank()) {
                 SmartImage(
                     model = if (playlistArtUri.startsWith("/")) java.io.File(playlistArtUri) else playlistArtUri,
                     contentDescription = playlist.name,

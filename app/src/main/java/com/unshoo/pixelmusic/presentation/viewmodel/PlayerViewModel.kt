@@ -1,5 +1,9 @@
 package com.unshoo.pixelmusic.presentation.viewmodel
 
+import com.unshoo.pixelmusic.data.model.combineAlbumTracks
+import com.unshoo.pixelmusic.data.repository.observeLibraryAlbumTracks
+import com.unshoo.pixelmusic.utils.OfflineAudioResolver
+
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.net.Uri
@@ -1333,7 +1337,8 @@ class PlayerViewModel @Inject constructor(
                 userPreferencesRepository.getPlaybackQueueSnapshotOnce()
             }.getOrNull() ?: return@launch
 
-            if (snapshot.items.isEmpty()) return@launch
+            if (snapshot.items.isEmpty() || _playerUiState.value.preparingSongId != null ||
+                playbackStateHolder.stablePlayerState.value.currentSong != null) return@launch
 
             val allSongsById = libraryStateHolder.allSongsById.value
             val restoredQueue = snapshot.items.map { item -> mapSnapshotItemToSong(item, allSongsById) }
@@ -1390,7 +1395,7 @@ class PlayerViewModel @Inject constructor(
                         val hasUnresolved = currentQueue.any { it.artistId == -1L && songsMap.containsKey(it.id) }
                         if (hasUnresolved) {
                             val updatedQueue: List<Song> = currentQueue.map { song ->
-                                songsMap[song.id] ?: song
+                                songsMap[song.id]?.withMissingTrackMetadata(song) ?: song
                             }
                             _playerUiState.update { it.copy(currentPlaybackQueue = updatedQueue.toPlaybackQueue()) }
                         }
@@ -1401,7 +1406,8 @@ class PlayerViewModel @Inject constructor(
                             val effectiveArt = richSong.albumArtUriString?.takeIf { it.isNotBlank() }
                                 ?: currentSong.albumArtUriString
                             playbackStateHolder.updateStablePlayerState {
-                                it.copy(currentSong = richSong.copy(albumArtUriString = effectiveArt))
+                                if (it.currentSong?.id != currentSong.id) it
+                                else it.copy(currentSong = richSong.copy(albumArtUriString = effectiveArt).withDisplayedMetadata(it.currentSong))
                             }
                         }
                     }
@@ -1715,8 +1721,7 @@ class PlayerViewModel @Inject constructor(
 
     private fun isStaleDisplayedItem(mediaId: String?): Boolean {
         if (isOutgoingCrossfadeItem(mediaId)) return true
-        val preparingId = _playerUiState.value.preparingSongId ?: return false
-        return mediaId != null && mediaId.removePrefix("song:") != preparingId.removePrefix("song:")
+        return isPendingPlaybackMismatch(_playerUiState.value.preparingSongId, mediaId)
     }
 
     private val mediaControllerListener = object : MediaController.Listener {
@@ -2063,6 +2068,13 @@ class PlayerViewModel @Inject constructor(
 
     // Daily mix state is now managed by DailyMixStateHolder
     val dailyMixSongs: StateFlow<ImmutableList<Song>> = dailyMixStateHolder.dailyMixSongs
+    internal suspend fun hasOfflineMixAudio(song: Song): Boolean {
+        if (OfflineAudioResolver.hasOfflineAudio(context, song)) return true
+        val fileId = song.telegramFileId?.takeIf { it > 0 } ?: return false
+        val telegram = telegramRepositoryProvider.get()
+        return telegram.isReady() && telegram.isFileCached(fileId)
+    }
+
     val yourMixSongs: StateFlow<ImmutableList<Song>> = dailyMixStateHolder.yourMixSongs
     val isDailyMixUpdating: StateFlow<Boolean> = dailyMixStateHolder.isUpdating
 
@@ -2180,7 +2192,7 @@ class PlayerViewModel @Inject constructor(
             val allAlbums = libraryStateHolder.albums.value
             if (allAlbums.isNotEmpty()) {
                 val randomAlbum = allAlbums.random()
-                val albumSongs = musicRepository.getSongsForAlbum(randomAlbum.id).first()
+                val albumSongs = resolveLibraryAlbumTracks(randomAlbum)
                 if (albumSongs.isNotEmpty()) {
                     playSongsShuffled(albumSongs, randomAlbum.title, startAtZero = true)
                 }
@@ -2882,9 +2894,9 @@ class PlayerViewModel @Inject constructor(
         // Ignore a cached outgoing snapshot after the incoming song is published.
         if (isStaleDisplayedItem(mediaItem?.mediaId)) return
         if (mediaItem != null) {
-            val song = resolveSongFromMediaItem(mediaItem)
+            val song = resolveSongFromMediaItem(mediaItem) ?: return
             val readyPosition = playerCtrl.currentPosition.coerceAtLeast(0L)
-            val songDurationHint = song?.duration?.coerceAtLeast(0L) ?: 0L
+            val songDurationHint = song.duration.coerceAtLeast(0L)
             val resolvedDuration = playbackStateHolder.resolveDurationForPlaybackState(
                 reportedDurationMs = playerCtrl.duration,
                 songDurationHintMs = songDurationHint,
@@ -3938,6 +3950,7 @@ class PlayerViewModel @Inject constructor(
             } else {
                 song
             }
+            _isSheetVisible.value = true
             beginPreparingSong(displaySong)
             playbackStateHolder.updateStablePlayerState {
                 it.copy(
@@ -3953,10 +3966,6 @@ class PlayerViewModel @Inject constructor(
         // 1. Play the seed song immediately so there is zero delay!
         if (!isAlreadyPlaying) {
             directPlaybackJob = viewModelScope.launch {
-                if (isDirectPlaybackRequestStale(requestToken)) return@launch
-                withContext(Dispatchers.IO) {
-                    saveYoutubeSongsToDb(listOf(song))
-                }
                 if (isDirectPlaybackRequestStale(requestToken)) return@launch
                 internalPlaySongs(
                     songsToPlay = listOf(song),
@@ -4367,7 +4376,11 @@ class PlayerViewModel @Inject constructor(
                     }
                 } else {
                     withContext(Dispatchers.IO) {
-                        musicRepository.getSongsForAlbum(album.id).first()
+                        if (album.libraryVariantIds.isNotEmpty()) {
+                            musicRepository.observeLibraryAlbumTracks(album.id, album.libraryVariantIds).first()
+                        } else {
+                            musicRepository.getSongsForAlbum(album.id).first()
+                        }
                     }
                 }
 
@@ -4588,17 +4601,22 @@ class PlayerViewModel @Inject constructor(
         val libraryMap = allSongsById ?: libraryStateHolder.allSongsById.value
         val queue = _playerUiState.value.currentPlaybackQueue
         val current = playbackStateHolder.stablePlayerState.value.currentSong
+        val queuedSong = queueSongsById?.get(rawId)
+            ?: queueSongsById?.get(bareId)
+            ?: if (queueSongsById == null) queue.find { it.id == rawId || it.id == bareId } else null
+        val itemSong = mediaMapper.resolveSongFromMediaItem(mediaItem)
 
         val resolvedSong =
             libraryMap[rawId]
                 ?: libraryMap[bareId]
-                ?: queueSongsById?.get(rawId)
-                ?: queueSongsById?.get(bareId)
-                ?: (if (queueSongsById == null) queue.find { it.id == rawId || it.id == bareId } else null)
-                ?: (if (current?.id == rawId || current?.id == bareId) current else null)
-                ?: mediaMapper.resolveSongFromMediaItem(mediaItem)
+                ?: queuedSong
+                ?: current?.takeIf { it.id == rawId || it.id == bareId }
+                ?: itemSong
 
-        return resolvedSong?.let { normalizeArtworkForResolvedSong(it, mediaItem) }
+        return resolvedSong?.let {
+            val enriched = it.withMissingTrackMetadata(queuedSong).withMissingTrackMetadata(itemSong)
+            normalizeArtworkForResolvedSong(enriched.withDisplayedMetadata(current), mediaItem)
+        }
     }
 
     private fun normalizeArtworkForResolvedSong(song: Song, mediaItem: MediaItem): Song {
@@ -4607,7 +4625,7 @@ class PlayerViewModel @Inject constructor(
         // the mini player reload the cover and its colours right after playback started.
         val displayed = playbackStateHolder.stablePlayerState.value.currentSong
         val displayedArt = displayed?.albumArtUriString?.takeIf { it.isNotBlank() }
-        if (displayed != null && displayedArt != null && displayed.id == song.id) {
+        if (displayed != null && displayedArt != null && song.matchesPlaybackTrack(displayed)) {
             return if (song.albumArtUriString != displayedArt) song.copy(albumArtUriString = displayedArt) else song
         }
         val rawMetadataArtwork =
@@ -5383,21 +5401,17 @@ class PlayerViewModel @Inject constructor(
         if (isStaleDisplayedItem(mediaItem.mediaId)) return
         val rawMediaId = mediaItem.mediaId
         val bareMediaId = if (rawMediaId.startsWith("song:")) rawMediaId.removePrefix("song:") else rawMediaId
-        val currentSongId = playbackStateHolder.stablePlayerState.value.currentSong?.id
+        val currentSong = playbackStateHolder.stablePlayerState.value.currentSong
+        val currentSongId = currentSong?.id
         if (currentSongId == rawMediaId || currentSongId == bareMediaId) {
+            val enriched = currentSong.withMissingTrackMetadata(resolveSongFromMediaItem(mediaItem))
             if (_playerUiState.value.preparingSongId == null && !dualPlayerEngine.isTransitionRunning()) {
-                playbackStateHolder.updateStablePlayerState { it.copy(currentMediaItemIndex = player.currentMediaItemIndex) }
+                playbackStateHolder.updateStablePlayerState {
+                    it.copy(currentSong = enriched, currentMediaItemIndex = player.currentMediaItemIndex)
+                }
             }
             return
         }
-
-        // MINIPLAYER GLITCH FIX: while a direct tap-request for another song is in
-        // flight (preparingSongId is set), the controller can still report the OLD
-        // current item until the seek/transition lands. Ignore stale reports so the
-        // miniplayer does NOT flash back to the previous song before the tapped song
-        // starts (it would otherwise show: tapped song -> old song -> tapped song).
-        val preparingSongId = _playerUiState.value.preparingSongId
-        if (preparingSongId != null && rawMediaId != preparingSongId && bareMediaId != preparingSongId) return
 
         playbackStateHolder.onPlaybackOccurrenceTransition(mediaItem.mediaId)
         preparePlaybackAudioMetadataForMedia(mediaItem.mediaId)
@@ -5533,7 +5547,7 @@ class PlayerViewModel @Inject constructor(
                 }
                 if (isPlaying) {
                     _isSheetVisible.value = true
-                    clearPreparingSongIfMatching(playerCtrl.currentMediaItem?.mediaId)
+                    playerCtrl.currentMediaItem?.mediaId?.let { clearPreparingSongIfMatching(it) }
                     startProgressUpdates()
 
                     playerCtrl.currentMediaItem?.let { currentItem ->
@@ -5559,6 +5573,7 @@ class PlayerViewModel @Inject constructor(
                 if (isRemoteSessionControllingPlayback()) return
                 val currentId = mediaItem?.mediaId
                 if (isStaleDisplayedItem(currentId)) return
+                if (currentId == null && (playerCtrl.mediaItemCount > 0 || dualPlayerEngine.masterPlayer.currentMediaItem != null)) return
                 playbackStateHolder.updateStablePlayerState { it.copy(currentMediaItemIndex = playerCtrl.currentMediaItemIndex) }
                 playbackStateHolder.onPlaybackOccurrenceTransition(currentId)
                 preparePlaybackAudioMetadataForMedia(currentId)
@@ -5596,7 +5611,7 @@ class PlayerViewModel @Inject constructor(
                     mediaItem?.let { transitionedItem ->
                         // This coroutine can resume after the fade starts. Its old item must
                         // never restore the outgoing artwork over the incoming song.
-                        if (isStaleDisplayedItem(transitionedItem.mediaId)) return@launch
+                        if (isStaleDisplayedItem(transitionedItem.mediaId) || playerCtrl.currentMediaItem?.mediaId != transitionedItem.mediaId) return@launch
                         val song = resolveSongFromMediaItem(transitionedItem)
                         if (song != null && (song.id.startsWith("youtube_") || song.youtubeId != null)) {
                             viewModelScope.launch(Dispatchers.IO) {
@@ -5629,7 +5644,7 @@ class PlayerViewModel @Inject constructor(
                         } else {
                             0L
                         }
-                        if (isStaleDisplayedItem(transitionedItem.mediaId)) return@launch
+                        if (isStaleDisplayedItem(transitionedItem.mediaId) || playerCtrl.currentMediaItem?.mediaId != transitionedItem.mediaId) return@launch
                         resetLyricsSearchState()
                         playbackStateHolder.updateStablePlayerState {
                             it.copy(
@@ -5732,8 +5747,8 @@ class PlayerViewModel @Inject constructor(
                     if (currentId != null) {
                         refreshPlaybackAudioMetadata(playerCtrl)
                         scheduleDynamicPlaybackMetadataRefresh(playerCtrl, currentId)
+                        clearPreparingSongIfMatching(currentId)
                     }
-                    clearPreparingSongIfMatching(currentId)
                     val readyPosition = playerCtrl.currentPosition.coerceAtLeast(0L)
                     val songDurationHint = playbackStateHolder.stablePlayerState.value.currentSong?.duration ?: 0L
                     val resolvedDuration = playbackStateHolder.resolveDurationForPlaybackState(
@@ -5746,7 +5761,7 @@ class PlayerViewModel @Inject constructor(
                     startProgressUpdates()
                     updateCurrentPlaybackQueueFromPlayer(playerCtrl)
                 }
-                if (playbackState == Player.STATE_IDLE && playerCtrl.mediaItemCount == 0) {
+                if (playbackState == Player.STATE_IDLE && playerCtrl.mediaItemCount == 0 && dualPlayerEngine.masterPlayer.currentMediaItem == null) {
                     val hasPreloadedQueue = _playerUiState.value.currentPlaybackQueue.isNotEmpty()
                     if (!isCastConnecting.value && !isRemotePlaybackActive.value && _playerUiState.value.preparingSongId == null && !hasPreloadedQueue) {
                         lyricsStateHolder.cancelLoading()
@@ -6287,7 +6302,7 @@ class PlayerViewModel @Inject constructor(
             effectiveStartSong
         }
         val initialStartIndex = songsToPlay.indexOfFirst { it.id == effectiveStartSong.id }.coerceAtLeast(0)
-        beginPreparingSong(displayStartSong)
+        if (_playerUiState.value.preparingSongId != displayStartSong.id) beginPreparingSong(displayStartSong)
         _playerUiState.update {
             it.copy(
                 currentPlaybackQueue = displayQueue,
@@ -6385,7 +6400,7 @@ class PlayerViewModel @Inject constructor(
                         dualPlayerEngine.replacePlaybackQueue(items, sources, startIndex, queueName)
                         playbackStateHolder.updateStablePlayerState {
                             it.copy(
-                                currentSong = effectiveStartSong,
+                                currentSong = it.currentSong?.takeIf { current -> current.id == displayStartSong.id } ?: displayStartSong,
                                 currentMediaItemIndex = startIndex,
                                 isShuffleEnabled = isShuffle
                             )
@@ -6422,15 +6437,7 @@ class PlayerViewModel @Inject constructor(
                         }
                     }
 
-                    // Warm next/prev + first-chunk cache OFF the critical path.
-                    launch(Dispatchers.IO) {
-                        runCatching {
-                            dualPlayerEngine.preResolveForPlayback(
-                                preparedPlaybackQueue.mediaItems,
-                                startIndex
-                            )
-                        }
-                    }
+                    dualPlayerEngine.warmPlaybackNeighbors(items, startIndex)
                 }
                 directPlaybackApplyJob = applyJob
                 applyJob.join()
@@ -7090,7 +7097,7 @@ class PlayerViewModel @Inject constructor(
         val songs = withContext(Dispatchers.IO) {
             buildList {
                 albumsToProcess.forEach { album ->
-                    val albumSongs = musicRepository.getSongsForAlbum(album.id).first()
+                    val albumSongs = resolveLibraryAlbumTracks(album)
                     if (albumSongs.isNotEmpty()) {
                         addAll(sortSongsForAlbumSelection(albumSongs))
                     }
@@ -7103,6 +7110,11 @@ class PlayerViewModel @Inject constructor(
             songs = songs,
             wasTrimmed = wasTrimmed
         )
+    }
+
+    private suspend fun resolveLibraryAlbumTracks(album: Album): List<Song> {
+        val tracks = musicRepository.observeLibraryAlbumTracks(album.id, album.libraryVariantIds).first()
+        return if (album.libraryVariantIds.isEmpty()) tracks else combineAlbumTracks(tracks)
     }
 
     private fun sortSongsForAlbumSelection(songs: List<Song>): List<Song> {

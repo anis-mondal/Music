@@ -2,6 +2,14 @@
 
 package com.unshoo.pixelmusic.presentation.screens
 
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.toShape
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import com.unshoo.pixelmusic.data.model.AlbumSongSource
+import com.unshoo.pixelmusic.data.model.combineAlbumTracks
+
 import com.unshoo.pixelmusic.presentation.navigation.navigateSafely
 import com.unshoo.pixelmusic.presentation.navigation.navigateSafelyReplacing
 
@@ -152,6 +160,7 @@ fun AlbumDetailScreen(
     playlistViewModel: PlaylistViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val selectedSourceName by viewModel.selectedSource.collectAsStateWithLifecycle()
     val stablePlayerState by playerViewModel.stablePlayerState.collectAsStateWithLifecycle()
     val favoriteIds by playerViewModel.favoriteSongIds.collectAsStateWithLifecycle()
     val navBarCompactMode by playerViewModel.navBarCompactMode.collectAsStateWithLifecycle()
@@ -278,7 +287,20 @@ fun AlbumDetailScreen(
 
             uiState.album != null -> {
                 val album = uiState.album!!
-                val songs = uiState.songs
+                val availableSources = remember(uiState.songs) {
+                    AlbumSongSource.entries.filter { source ->
+                        source == AlbumSongSource.ALL || uiState.songs.any(source::includes)
+                    }
+                }
+                val selectedSource = availableSources.firstOrNull { it.name == selectedSourceName }
+                    ?: AlbumSongSource.ALL
+                val songs = remember(uiState.songs, selectedSource, availableSources) {
+                    when {
+                        selectedSource != AlbumSongSource.ALL -> uiState.songs.filter(selectedSource::includes)
+                        availableSources.size > 2 -> combineAlbumTracks(uiState.songs)
+                        else -> uiState.songs
+                    }
+                }
                 val songsByDisc = remember(songs) {
                     songs.groupBy { it.discNumber ?: 1 }
                 }
@@ -549,6 +571,28 @@ fun AlbumDetailScreen(
                         }
                     }
 
+                    val showSourceSwitcher = !isSelectionMode && availableSources.size > 2
+                    val albumActions: @Composable RowScope.() -> Unit = {
+                        if (showSourceSwitcher) {
+                            AlbumSourceButton(selectedSource) {
+                                val next = (availableSources.indexOf(selectedSource) + 1) % availableSources.size
+                                viewModel.selectSource(availableSources[next])
+                            }
+                        }
+                        Box {
+                            IconButton(onClick = {
+                                if (isSelectionMode) showMultiSelectionSheet = true
+                                else showActionsMenu = true
+                            }) {
+                                Icon(
+                                    Icons.Rounded.MoreVert,
+                                    contentDescription = "Options",
+                                    modifier = Modifier.offset(x = if (showSourceSwitcher) (-4).dp else 0.dp)
+                                )
+                            }
+                            if (!isSelectionMode) albumDropdownMenu()
+                        }
+                    }
                     if (UseSharedCollapsibleTopBarProbe) {
                         SharedAlbumTopBarProbe(
                             album = album,
@@ -573,20 +617,8 @@ fun AlbumDetailScreen(
                                     playerViewModel.playSongsShuffled(songs, album.title, startAtZero = true)
                                 }
                             },
-                            actions = {
-                                IconButton(onClick = {
-                                    if (isSelectionMode) {
-                                        showMultiSelectionSheet = true
-                                    } else {
-                                        showActionsMenu = true
-                                    }
-                                }) {
-                                    Icon(Icons.Rounded.MoreVert, contentDescription = "Options")
-                                }
-                                if (!isSelectionMode) {
-                                    albumDropdownMenu()
-                                }
-                            }
+                            showSourceSwitcher = showSourceSwitcher,
+                            actions = albumActions
                         )
                     } else {
                         CollapsingAlbumTopBar(
@@ -612,20 +644,7 @@ fun AlbumDetailScreen(
                                     playerViewModel.playSongsShuffled(songs, album.title, startAtZero = true)
                                 }
                             },
-                            actions = {
-                                IconButton(onClick = {
-                                    if (isSelectionMode) {
-                                        showMultiSelectionSheet = true
-                                    } else {
-                                        showActionsMenu = true
-                                    }
-                                }) {
-                                    Icon(Icons.Rounded.MoreVert, contentDescription = "Options")
-                                }
-                                if (!isSelectionMode) {
-                                    albumDropdownMenu()
-                                }
-                            }
+                            actions = albumActions
                         )
                     }
                 }
@@ -887,6 +906,41 @@ fun AlbumDetailScreen(
 }
 
 @Composable
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+private fun AlbumSourceButton(source: AlbumSongSource, onClick: () -> Unit) {
+    val label = stringResource(when (source) {
+        AlbumSongSource.ALL -> R.string.album_source_all
+        AlbumSongSource.LOCAL -> R.string.album_source_local
+        AlbumSongSource.TELEGRAM -> R.string.album_source_telegram
+        AlbumSongSource.YOUTUBE -> R.string.album_source_youtube
+    })
+    val icon = when (source) {
+        AlbumSongSource.ALL -> R.drawable.rounded_library_music_24
+        AlbumSongSource.LOCAL -> R.drawable.rounded_folder_24
+        AlbumSongSource.TELEGRAM -> R.drawable.telegram
+        AlbumSongSource.YOUTUBE -> R.drawable.ic_youtube_cutout
+    }
+    val shape = MaterialShapes.Clover4Leaf.toShape()
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.size(48.dp).semantics { stateDescription = label }
+    ) {
+        Box(
+            modifier = Modifier.offset(x = 4.dp).size(36.dp)
+                .background(MaterialTheme.colorScheme.secondaryContainer, shape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                painter = painterResource(icon),
+                contentDescription = stringResource(R.string.album_source_switch),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun SharedAlbumTopBarProbe(
     album: Album,
     songsCount: Int,
@@ -896,6 +950,7 @@ private fun SharedAlbumTopBarProbe(
     onHeaderArtworkState: ((AsyncImagePainter.State) -> Unit)? = null,
     onBackPressed: () -> Unit,
     onPlayClick: () -> Unit,
+    showSourceSwitcher: Boolean,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     val surfaceColor = MaterialTheme.colorScheme.surface
@@ -970,7 +1025,7 @@ private fun SharedAlbumTopBarProbe(
             containerColor = surfaceColor.copy(alpha = solidAlpha),
             collapsedTitleStartPadding = 68.dp,
             expandedTitleStartPadding = 24.dp,
-            collapsedTitleEndPadding = 24.dp,
+            collapsedTitleEndPadding = if (showSourceSwitcher) 104.dp else 56.dp,
             expandedTitleEndPadding = 136.dp,
             containerHeightRange = 112.dp to 56.dp,
             titleStyle = MaterialTheme.typography.headlineMedium.copy(

@@ -359,6 +359,146 @@ class SearchStateHolderTest {
         assertEquals(setOf("RDCLAK5uy_hits", "PL_offline_fail"), fakeRemote.fetchedPlaylistIds.toSet())
     }
 
+    @Test
+    fun `search deduplicates repeated songs albums artists and playlists across ids and pagination`() {
+        val dispatcher = StandardTestDispatcher()
+        val scope = TestScope(dispatcher)
+        var nextPageCalls = 0
+        val remote = FakeRemoteDataSource(
+            firstPageHandler = { _, _ ->
+                Result.success(
+                    SearchPage(
+                        items = listOf(
+                            song("vid_1", "Tum Hi Ho", "Arijit Singh").copy(duration = 262),
+                            song("vid_2", "Tum Hi Ho", "Arijit Singh - Topic").copy(duration = 263, isVideo = true),
+                            song("vid_lofi", "Tum Hi Ho (Lofi)", "Arijit Singh").copy(duration = 210),
+                            unshoo.ianshulyadav.pixelmusic.innertube.models.AlbumItem(
+                                browseId = "MPREb_1",
+                                playlistId = "OLAK_1",
+                                title = "Aashiqui 2",
+                                artists = listOf(YtArtist("Mithoon", null)),
+                                thumbnail = "https://example.com/alb1.jpg",
+                            ),
+                            unshoo.ianshulyadav.pixelmusic.innertube.models.AlbumItem(
+                                browseId = "MPREb_2",
+                                playlistId = "OLAK_2",
+                                title = "Aashiqui 2",
+                                artists = listOf(YtArtist("Mithoon", null)),
+                                thumbnail = "https://example.com/alb2.jpg",
+                            ),
+                            YtArtistItem(
+                                id = "UC_arijit",
+                                title = "Arijit Singh",
+                                thumbnail = null,
+                                shuffleEndpoint = null,
+                                radioEndpoint = null,
+                            ),
+                            YtArtistItem(
+                                id = "UC_arijit_topic",
+                                title = "Arijit Singh - Topic",
+                                thumbnail = null,
+                                shuffleEndpoint = null,
+                                radioEndpoint = null,
+                            ),
+                            ytPlaylist("VLPL_123", "Arijit Hits", "User", null),
+                            ytPlaylist("PL_123", "Arijit Hits", "User", null),
+                        ),
+                        continuations = listOf("tok_1"),
+                    )
+                )
+            },
+            nextPageHandler = { tokens ->
+                nextPageCalls++
+                if (tokens == listOf("tok_1")) {
+                    SearchPage(
+                        items = listOf(
+                            song("vid_3", "Tum Hi Ho", "Arijit Singh").copy(duration = 262),
+                            song("vid_4", "Channa Mereya", "Arijit Singh").copy(duration = 289),
+                        ),
+                        // Deliberately re-emit an already seen token to ensure we don't loop.
+                        continuations = listOf("tok_1"),
+                    )
+                } else {
+                    SearchPage()
+                }
+            },
+        )
+
+        val holder = SearchStateHolder(appContext, prefs, musicRepository, remote, ioDispatcher = dispatcher)
+        holder.initialize(scope)
+        holder.performSearch("tum hi ho")
+        scope.advanceUntilIdle()
+
+        assertEquals(
+            listOf("youtube_vid_1", "youtube_vid_lofi"),
+            holder.searchResults.value.filterIsInstance<SearchResultItem.SongItem>().map { it.song.id }
+        )
+        assertEquals(1, holder.searchResults.value.filterIsInstance<SearchResultItem.AlbumItem>().size)
+        assertEquals(1, holder.searchResults.value.filterIsInstance<SearchResultItem.ArtistItem>().size)
+        assertEquals(1, holder.searchResults.value.filterIsInstance<SearchResultItem.PlaylistItem>().size)
+
+        holder.loadMoreSearch()
+        scope.advanceUntilIdle()
+        holder.loadMoreSearch()
+        scope.advanceUntilIdle()
+
+        assertEquals(1, nextPageCalls)
+        assertEquals(
+            listOf("youtube_vid_1", "youtube_vid_lofi", "youtube_vid_4"),
+            holder.searchResults.value.filterIsInstance<SearchResultItem.SongItem>().map { it.song.id }
+        )
+    }
+
+    @Test
+    fun `jiosaavn and live suggestions deduplicate repeated tracks and queries`() {
+        val dispatcher = StandardTestDispatcher()
+        val scope = TestScope(dispatcher)
+        searchSourceFlow.value = SearchSource.JIOSAAVN
+        val saavnItem1 = SaavnSong(
+            id = "s1",
+            name = "Gani",
+            duration = 217,
+            artists = com.unshoo.pixelmusic.data.remote.saavn.SaavnArtists(
+                primary = listOf(com.unshoo.pixelmusic.data.remote.saavn.SaavnArtistItem("a1", "Akhil"))
+            ),
+            downloadUrl = listOf(com.unshoo.pixelmusic.data.remote.saavn.SaavnDownloadUrl("320kbps", "https://example.com/1.mp4")),
+        )
+        val saavnItem2 = saavnItem1.copy(id = "s2")
+        val saavnItemRemix = saavnItem1.copy(id = "s3", name = "Gani (Remix)")
+        val saavnShortClip = saavnItem1.copy(id = "s4", duration = 30)
+        val remote = FakeRemoteDataSource(
+            saavnHandler = { _, _ -> Result.success(listOf(saavnItem1, saavnItem2, saavnItemRemix, saavnShortClip)) },
+            suggestionsHandler = {
+                Result.success(
+                    SearchSuggestions(
+                        queries = listOf("Gani", "gani", "Gani Akhil"),
+                        recommendedItems = listOf(
+                            song("yt1", "Gani", "Akhil").copy(duration = 217),
+                            song("yt2", "Gani", "Akhil").copy(duration = 217),
+                        ),
+                    )
+                )
+            },
+        )
+
+        val holder = SearchStateHolder(appContext, prefs, musicRepository, remote, ioDispatcher = dispatcher)
+        holder.initialize(scope)
+        holder.performSearch("gani")
+        scope.advanceUntilIdle()
+
+        assertEquals(
+            listOf("saavn_s1", "saavn_s3", "saavn_s4"),
+            holder.searchResults.value.filterIsInstance<SearchResultItem.SongItem>().map { it.song.id }
+        )
+
+        scope.runTest {
+            val suggestions = holder.liveSuggestions("gani")
+            assertEquals(listOf("Gani", "Gani Akhil"), suggestions.queries)
+            assertEquals(1, suggestions.items.size)
+            holder.onCleared()
+        }
+    }
+
     private class FakeRemoteDataSource(
         private val firstPageHandler: suspend (String, SearchFilterType) -> Result<SearchPage> =
             { _, _ -> Result.success(SearchPage()) },
