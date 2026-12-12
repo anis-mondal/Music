@@ -65,6 +65,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Card
@@ -531,7 +532,7 @@ fun SearchScreen(
                                     )
                                 }
 
-                                if (recentPicks.isNotEmpty()) {
+                                if (recentPicks.isNotEmpty() || searchUiState.searchHistory.isNotEmpty()) {
                                     item(key = "recent_searches_section", contentType = "recent_searches") {
                                         RecentSearchesSection(
                                             picks = recentPicks,
@@ -1041,6 +1042,17 @@ fun SearchScreen(
 }
 
 @Composable
+fun SearchResultSectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp, horizontal = 4.dp)
+    )
+}
+
+@Composable
 fun SearchHistoryList(
     historyItems: List<SearchHistoryItem>,
     onHistoryClick: (String) -> Unit,
@@ -1203,14 +1215,28 @@ fun SearchResultsList(
         return
     }
 
-    val itemKeys = remember(results) {
-        uniqueLazyKeys(results) { item ->
-            when (item) {
-                is SearchResultItem.SongItem -> "song_" + item.song.id
-                is SearchResultItem.AlbumItem -> "album_" + item.album.id
-                is SearchResultItem.ArtistItem -> "artist_" + item.artist.id
-                is SearchResultItem.PlaylistItem -> "playlist_" + item.playlist.id
+    val sections = remember(results, currentFilter) {
+        if (currentFilter == SearchFilterType.ALL) {
+            listOf(SearchFilterType.ALL to results)
+        } else {
+            val grouped = results.groupBy { item ->
+                when (item) {
+                    is SearchResultItem.SongItem -> if (currentFilter == SearchFilterType.VIDEOS) {
+                        SearchFilterType.VIDEOS
+                    } else {
+                        SearchFilterType.SONGS
+                    }
+                    is SearchResultItem.AlbumItem -> SearchFilterType.ALBUMS
+                    is SearchResultItem.ArtistItem -> SearchFilterType.ARTISTS
+                    is SearchResultItem.PlaylistItem -> SearchFilterType.PLAYLISTS
+                }
             }
+            val order = if (currentFilter == SearchFilterType.VIDEOS) {
+                listOf(SearchFilterType.VIDEOS)
+            } else {
+                listOf(SearchFilterType.SONGS, SearchFilterType.ALBUMS, SearchFilterType.ARTISTS, SearchFilterType.PLAYLISTS)
+            }
+            order.mapNotNull { type -> grouped[type]?.let { type to it } }
         }
     }
     val searchQueueName = remember(searchQuery) {
@@ -1221,26 +1247,36 @@ fun SearchResultsList(
     }
     val recordPickContext = LocalContext.current.applicationContext
     val recordPickScope = rememberCoroutineScope()
-    val onSongResultClick = remember(playerViewModel, onItemSelected, searchQueueName, focusManager, keyboardController) {
+    val recordEnteredQuery = remember(playerViewModel, searchQuery) {
+        {
+            searchQuery.trim()
+                .takeIf { it.isNotEmpty() }
+                ?.let(playerViewModel::onSearchQuerySubmitted)
+        }
+    }
+    val onSongResultClick = remember(playerViewModel, onItemSelected, searchQueueName, focusManager, keyboardController, recordEnteredQuery) {
         { song: Song ->
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
             playerViewModel.showAndPlaySong(song, listOf(song), searchQueueName)
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addSong(recordPickContext, song) }
             onItemSelected()
         }
     }
 
-    val onArtistPlayClick = remember(playerViewModel, onItemSelected) {
+    val onArtistPlayClick = remember(playerViewModel, onItemSelected, recordEnteredQuery) {
         { artist: Artist ->
             playerViewModel.playArtist(artist)
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addArtist(recordPickContext, artist) }
             onItemSelected()
         }
     }
 
-    val onArtistOpenClick = remember(navController, onItemSelected) {
+    val onArtistOpenClick = remember(navController, onItemSelected, recordEnteredQuery) {
         { artist: Artist ->
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addArtist(recordPickContext, artist) }
             val targetId = artist.channelId ?: artist.id.toString()
             navController.navigateSafelyReplacing(
@@ -1251,16 +1287,18 @@ fun SearchResultsList(
         }
     }
 
-    val onAlbumPlayClick = remember(playerViewModel, onItemSelected) {
+    val onAlbumPlayClick = remember(playerViewModel, onItemSelected, recordEnteredQuery) {
         { album: Album ->
             playerViewModel.playAlbum(album)
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addAlbum(recordPickContext, album) }
             onItemSelected()
         }
     }
 
-    val onAlbumOpenClick = remember(navController, onItemSelected) {
+    val onAlbumOpenClick = remember(navController, onItemSelected, recordEnteredQuery) {
         { album: Album ->
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addAlbum(recordPickContext, album) }
             navController.navigateSafelyReplacing(
                 route = Screen.AlbumDetail.createRoute(album.id),
@@ -1271,9 +1309,10 @@ fun SearchResultsList(
     }
 
     val coroutineScope = rememberCoroutineScope()
-    val onPlaylistPlayClick: (Playlist) -> Unit = remember(playerViewModel, onItemSelected, isShuffleEnabled, coroutineScope) {
+    val onPlaylistPlayClick: (Playlist) -> Unit = remember(playerViewModel, onItemSelected, isShuffleEnabled, coroutineScope, recordEnteredQuery) {
         { playlist ->
             val playlistId = playlist.id
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addPlaylist(recordPickContext, playlist) }
             coroutineScope.launch {
                 if (playlistId.startsWith("PL") || playlistId.startsWith("VL") || playlistId.toLongOrNull() == null) {
@@ -1319,8 +1358,9 @@ fun SearchResultsList(
         }
     }
 
-    val onPlaylistOpenClick = remember(navController, onItemSelected) {
+    val onPlaylistOpenClick = remember(navController, onItemSelected, recordEnteredQuery) {
         { playlist: Playlist ->
+            recordEnteredQuery()
             recordPickScope.launch { com.unshoo.pixelmusic.data.preferences.RecentSearchPicks.addPlaylist(recordPickContext, playlist) }
             navController.navigateSafely(Screen.PlaylistDetail.createRoute(playlist.id))
             onItemSelected()
@@ -1354,6 +1394,19 @@ fun SearchResultsList(
     val imePadding = WindowInsets.ime.getBottom(localDensity).dp
     val systemBarPaddingBottom = WindowInsets.systemBars.asPaddingValues().calculateBottomPadding() + 94.dp
 
+    val keysBySection = remember(sections) {
+        sections.associate { (type, items) ->
+            type to uniqueLazyKeys(items) { item ->
+                when (item) {
+                    is SearchResultItem.SongItem -> "song_" + item.song.id
+                    is SearchResultItem.AlbumItem -> "album_" + item.album.id
+                    is SearchResultItem.ArtistItem -> "artist_" + item.artist.id
+                    is SearchResultItem.PlaylistItem -> "playlist_" + item.playlist.id
+                }
+            }
+        }
+    }
+
     LazyColumn(
         state = lazyListState,
         modifier = Modifier
@@ -1377,19 +1430,32 @@ fun SearchResultsList(
                 modifier = Modifier.clickable { onSubmitQuery(query) }
             )
         }
-        items(
-            count = results.size,
-            key = { index -> itemKeys[index] },
-            contentType = { index ->
-                when (results[index]) {
-                    is SearchResultItem.SongItem -> "search_song"
-                    is SearchResultItem.AlbumItem -> "search_album"
-                    is SearchResultItem.ArtistItem -> "search_artist"
-                    is SearchResultItem.PlaylistItem -> "search_playlist"
-                }
+        sections.forEach { (type, sectionItems) ->
+            val sectionTitle = when (type) {
+                SearchFilterType.SONGS -> "Songs"
+                SearchFilterType.VIDEOS -> "Videos"
+                SearchFilterType.ALBUMS -> "Albums"
+                SearchFilterType.ARTISTS -> "Artists"
+                SearchFilterType.PLAYLISTS -> "Playlists"
+                SearchFilterType.ALL -> null
             }
-        ) { index ->
-            val item = results[index]
+            if (sectionTitle != null) {
+                item(key = "header_" + type.name) { SearchResultSectionHeader(sectionTitle) }
+            }
+            val keys = keysBySection.getValue(type)
+            items(
+                count = sectionItems.size,
+                key = { index -> keys[index] },
+                contentType = { index ->
+                    when (sectionItems[index]) {
+                        is SearchResultItem.SongItem -> "search_song"
+                        is SearchResultItem.AlbumItem -> "search_album"
+                        is SearchResultItem.ArtistItem -> "search_artist"
+                        is SearchResultItem.PlaylistItem -> "search_playlist"
+                    }
+                }
+            ) { index ->
+                val item = sectionItems[index]
                 Box(modifier = Modifier.padding(bottom = 12.dp)) {
                     when (item) {
                         is SearchResultItem.SongItem -> if (featuredSongId != null &&
@@ -1453,6 +1519,7 @@ fun SearchResultsList(
             }
         }
     }
+}
 
 @Composable
 private fun FeaturedSearchSong(
@@ -1463,26 +1530,90 @@ private fun FeaturedSearchSong(
     onSave: () -> Unit,
     onMoreOptionsClick: (Song) -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
+    val cardColor by animateColorAsState(
+        targetValue = if (isCurrentSong) colors.primaryContainer else colors.surfaceContainerHigh,
+        label = "topResultCardColor",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (isCurrentSong) colors.onPrimaryContainer else colors.onSurface,
+        label = "topResultContentColor",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (isCurrentSong) colors.onPrimaryContainer else colors.primary,
+        label = "topResultLabelColor",
+    )
+    val cardCorner by animateDpAsState(
+        targetValue = if (isCurrentSong) 34.dp else 26.dp,
+        label = "topResultCardCorner",
+    )
+    val albumCorner by animateDpAsState(
+        targetValue = if (isCurrentSong) 30.dp else 14.dp,
+        label = "topResultAlbumCorner",
+    )
+
     Card(
-        shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(cardCorner),
+        colors = CardDefaults.cardColors(
+            containerColor = cardColor,
+            contentColor = contentColor,
+        ),
     ) {
         Text(
             text = stringResource(R.string.search_top_result),
             style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 4.dp),
-        )
-        EnhancedSongListItem(
-            song = song,
-            isPlaying = isPlaying,
-            isCurrentSong = isCurrentSong,
-            containerColorOverride = Color.Transparent,
-            onMoreOptionsClick = onMoreOptionsClick,
-            onClick = onPlay,
+            color = labelColor,
+            modifier = Modifier.padding(start = 18.dp, top = 14.dp, bottom = 6.dp),
         )
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onPlay)
+                .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SmartImage(
+                model = song.albumArtUriString,
+                contentDescription = song.title,
+                shape = RoundedCornerShape(albumCorner),
+                targetSize = SmartImageListTargetSize,
+                isThumbnail = true,
+                modifier = Modifier.size(60.dp),
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = song.displayArtist,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = contentColor.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(
+                onClick = { onMoreOptionsClick(song) },
+                colors = IconButtonDefaults.iconButtonColors(contentColor = contentColor),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "More options",
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Button(onClick = onPlay, modifier = Modifier.weight(1f)) {
@@ -1490,8 +1621,14 @@ private fun FeaturedSearchSong(
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.play_playback))
             }
-            OutlinedButton(onClick = onSave, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.search_save_to_playlist))
+            OutlinedButton(
+                onClick = onSave,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = stringResource(R.string.search_save_to_playlist),
+                    color = contentColor,
+                )
             }
         }
     }

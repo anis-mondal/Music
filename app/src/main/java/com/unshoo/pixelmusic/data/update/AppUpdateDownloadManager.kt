@@ -1,7 +1,6 @@
 package com.unshoo.pixelmusic.data.update
 
 import android.content.Context
-import com.unshoo.pixelmusic.data.model.update.PixelMusicApk
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -82,7 +81,7 @@ class AppUpdateDownloadManager @Inject constructor(
     /**
      * Downloads the APK file from [downloadUrl] and launches installation.
      */
-    fun startDownload(downloadUrl: String, fileName: String, build: PixelMusicApk) {
+    fun startDownload(downloadUrl: String, fileName: String) {
         if (_downloadState.value is UpdateDownloadState.Downloading) {
             Timber.d("Download already in progress.")
             return
@@ -149,7 +148,7 @@ class AppUpdateDownloadManager @Inject constructor(
                     }
                 }
 
-                if (!isExpectedApk(targetFile, build)) {
+                if (!isExpectedApk(targetFile)) {
                     Timber.e("Downloaded file is not a PixelMusic APK; refusing to install")
                     targetFile.delete()
                     _downloadState.value = UpdateDownloadState.Error("Downloaded file is not a valid PixelMusic update")
@@ -174,11 +173,16 @@ class AppUpdateDownloadManager @Inject constructor(
      * The archive must parse as an APK for this app. The system installer already refuses an
      * update signed with a different key, so the package name is what keeps an unrelated app out.
      */
-    private fun isExpectedApk(apkFile: File, build: PixelMusicApk): Boolean {
+    private fun isExpectedApk(apkFile: File): Boolean {
         val info = runCatching {
             context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
         }.getOrNull() ?: return false
-        return info.packageName == build.applicationId
+        val allowed = setOf(
+            context.packageName,
+            context.packageName.removeSuffix(".debug"),
+            "com.unshoo.pixelmusic"
+        )
+        return info.packageName in allowed
     }
 
     /**

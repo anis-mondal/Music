@@ -13,8 +13,6 @@ import com.unshoo.pixelmusic.data.model.Playlist
 import com.unshoo.pixelmusic.data.model.Song
 import com.unshoo.pixelmusic.data.preferences.PlaylistPreferencesRepository
 import com.unshoo.pixelmusic.data.preferences.UserPreferencesRepository
-import com.unshoo.pixelmusic.data.model.SearchFilterType
-import com.unshoo.pixelmusic.data.remote.youtube.YouTubeMusicSearch
 import com.unshoo.pixelmusic.data.remote.youtube.toNativeSong
 import com.unshoo.pixelmusic.data.repository.MusicRepository
 import com.unshoo.pixelmusic.utils.ContentFilterUtils
@@ -425,15 +423,10 @@ class CarLibraryTree @Inject constructor(
         // 2. Search YouTube Music online
         val isLocalMode = runCatching { userPreferencesRepository.localModeEnabledFlow.first() }.getOrDefault(false)
         if (!isLocalMode) {
-            // First try YouTube Music mixed search (same as in-app search!)
+            // First try the ranked page (same InnerTube request as the in-app search screen).
             runCatching {
-                val summaryPage = YouTubeMusicSearch.firstPage(
-                    query = trimmed,
-                    filter = SearchFilterType.ALL,
-                    rules = YouTubeMusicSearch.ContentRules(),
-                    accountKey = YouTube.searchAccountKey(),
-                )
-                val songItems = summaryPage.items.filterIsInstance<SongItem>()
+                val rankedItems = YouTube.searchPage(trimmed).getOrNull()?.items.orEmpty()
+                val songItems = rankedItems.filterIsInstance<SongItem>()
                 for (item in songItems) {
                     val nativeSong = item.toNativeSong()
                     if (isSongAllowed(nativeSong, trimmed)) {

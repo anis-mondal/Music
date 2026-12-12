@@ -165,9 +165,7 @@ fun ShareBottomSheet(
 
     // Card mode: 0 = Song Card, 1 = Lyrics Card
     var selectedCardMode by remember { mutableStateOf(0) }
-    // Lyrics card style: false = Glass, true = Solid Color
-    var useSolidLyricsCard by remember { mutableStateOf(false) }
-    // Song card theme mode: true = Dark palette, false = Light palette
+    // Song & lyrics card theme mode: true = Dark palette, false = Light palette
     var isCardDark by remember { mutableStateOf(true) }
 
     // Lyric state
@@ -476,82 +474,6 @@ fun ShareBottomSheet(
                     Spacer(Modifier.height(12.dp))
                 }
 
-                // ── Card Style Selector for Lyrics Mode ─────────────────────
-                if (selectedCardMode == 1) {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 20.dp)
-                            .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = stringResource(R.string.share_card_style),
-                            fontFamily = GoogleSansRounded,
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        
-                        // Sleek Segmented Pill Container
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.padding(vertical = 2.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val glassScale by animateFloatAsState(targetValue = if (!useSolidLyricsCard) 1.02f else 1f, label = "glassScale")
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (!useSolidLyricsCard) primaryColor else Color.Transparent,
-                                    modifier = Modifier
-                                        .graphicsLayer {
-                                            scaleX = glassScale
-                                            scaleY = glassScale
-                                        }
-                                        .clickable { useSolidLyricsCard = false }
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.share_glass),
-                                        fontFamily = GoogleSansRounded,
-                                        fontWeight = if (!useSolidLyricsCard) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 13.sp,
-                                        color = if (!useSolidLyricsCard) onPrimaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                                    )
-                                }
-
-                                val solidScale by animateFloatAsState(targetValue = if (useSolidLyricsCard) 1.02f else 1f, label = "solidScale")
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (useSolidLyricsCard) primaryColor else Color.Transparent,
-                                    modifier = Modifier
-                                        .graphicsLayer {
-                                            scaleX = solidScale
-                                            scaleY = solidScale
-                                        }
-                                        .clickable { useSolidLyricsCard = true }
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.share_solid),
-                                        fontFamily = GoogleSansRounded,
-                                        fontWeight = if (useSolidLyricsCard) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 13.sp,
-                                        color = if (useSolidLyricsCard) onPrimaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                }
-
                 // ── 9:16 Card Preview (Capturable) ──────────────────────────
                 Box(
                     modifier = Modifier
@@ -560,31 +482,36 @@ fun ShareBottomSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     AnimatedContent(
-                        targetState = Triple(selectedCardMode, selectedLyrics.toList(), useSolidLyricsCard),
+                        targetState = Pair(selectedCardMode, selectedLyrics.toList()),
                         transitionSpec = {
                             fadeIn(tween(200)) togetherWith fadeOut(tween(150))
                         },
                         label = "cardPreview"
-                    ) { (mode, lyricsList, solidMode) ->
-                        ShareableCard(
+                    ) { (mode, lyricsList) ->
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth(0.70f)
-                                .capturable(captureController),
-                            song = song,
-                            isLyricsMode = mode == 1,
-                            selectedLyrics = lyricsList,
-                            themeStyle = activeThemeStyle,
-                            colorScheme = colorScheme,
-                            cardShape = cardShape,
-                            albumColorScheme = albumColorSchemeState,
-                            useSolidLyricsCard = solidMode,
-                            isCardDark = isCardDark,
-                            isBlurEnabled = isStoryCardBlurActive,
-                            formatTag = formatTag,
-                            playbackMimeType = playbackMimeType,
-                            playbackSampleRate = playbackSampleRate,
-                            playbackBitDepth = playbackBitDepth,
-                        )
+                                .shadow(elevation = 16.dp, shape = cardShape, clip = true)
+                                .clip(cardShape)
+                        ) {
+                            ShareableCard(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .capturable(captureController),
+                                song = song,
+                                isLyricsMode = mode == 1,
+                                selectedLyrics = lyricsList,
+                                themeStyle = activeThemeStyle,
+                                colorScheme = colorScheme,
+                                albumColorScheme = albumColorSchemeState,
+                                isCardDark = isCardDark,
+                                isBlurEnabled = isStoryCardBlurActive,
+                                formatTag = formatTag,
+                                playbackMimeType = playbackMimeType,
+                                playbackSampleRate = playbackSampleRate,
+                                playbackBitDepth = playbackBitDepth,
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -961,9 +888,7 @@ private fun ShareableCard(
     selectedLyrics: List<String>,
     themeStyle: ShareThemeStyle,
     colorScheme: ColorScheme,
-    cardShape: Shape,
     albumColorScheme: ColorSchemePair?,
-    useSolidLyricsCard: Boolean = false,
     isCardDark: Boolean = true,
     isBlurEnabled: Boolean = false,
     formatTag: String? = null,
@@ -986,11 +911,10 @@ private fun ShareableCard(
     // Inner song mini card theme (switchable between Light and Dark palette)
     val activeCardScheme = if (isCardDark) darkScheme else lightScheme
 
+    // Full-bleed 9:16 rectangular canvas for crisp exports (preview wrapper handles rounding).
     Box(
         modifier = modifier
             .aspectRatio(cardRatio)
-            .shadow(elevation = 16.dp, shape = cardShape, clip = true)
-            .clip(cardShape)
     ) {
         // ── 1. Outer Background (Always Dark & Dynamic) ─────────────────────
         // Lyrics card: full-bleed album art as background
@@ -1139,85 +1063,28 @@ private fun ShareableCard(
         )
 
         // ── 2. Foreground Content Column ────────────────────────────────────
-        // Song card: centred. Lyrics card: the v1.6 layout, panel at the bottom with the
-        // PixelMusic pill under it.
+        // Centered in the 9:16 story safe zone (Spotify / Apple Music style)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = if (isLyricsMode) 24.dp else 20.dp),
-            verticalArrangement = if (isLyricsMode) Arrangement.Top else Arrangement.Center,
+                .padding(horizontal = 20.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (isLyricsMode) Spacer(Modifier.weight(1f))
             if (!isLyricsMode) {
                 // ── SONG CARD (Full Player Sheet Layout) ──────────────────────
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(0.82f)
+                        .fillMaxWidth(0.84f)
                         .clip(AbsoluteSmoothCornerShape(18.dp, 60))
                         .background(activeCardScheme.primaryContainer),
                     contentAlignment = Alignment.Center
                 ) {
                     if (isBlurEnabled) {
-                        // 1. Vibrant Gaussian Blur Layer (exact match with FullPlayerAtmosphereBackground)
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .graphicsLayer {
-                                    scaleX = 1.20f
-                                    scaleY = 1.20f
-                                    alpha = if (isCardDark) 0.65f else 0.45f
-                                }
-                                .then(
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                        Modifier.blur(if (isCardDark) 52.dp else 60.dp)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                        ) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(LocalContext.current)
-                                    .data(song.albumArtUriString)
-                                    .size(96, 96)
-                                    .build(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-
-                        // 2. Contrast & Harmonization Layer (exact match with FullPlayerAtmosphereBackground)
-                        Box(
-                            modifier = Modifier
-                                .matchParentSize()
-                                .drawBehind {
-                                    if (!isCardDark) {
-                                        drawRect(
-                                            color = activeCardScheme.primaryContainer.copy(alpha = 0.20f)
-                                        )
-                                    } else {
-                                        drawRect(
-                                            color = Color(0xFF090D14).copy(alpha = 0.28f)
-                                        )
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                0.0f to Color.Black.copy(alpha = 0.18f),
-                                                0.35f to Color.Transparent,
-                                                1.0f to Color.Transparent
-                                            )
-                                        )
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                0.0f to Color.Transparent,
-                                                0.65f to Color.Transparent,
-                                                0.82f to Color.Black.copy(alpha = 0.42f),
-                                                0.92f to Color.Black.copy(alpha = 0.68f),
-                                                1.0f to Color(0xFF090D13).copy(alpha = 0.82f)
-                                            )
-                                        )
-                                    }
-                                }
+                        MiniCardAtmosphereBackdrop(
+                            albumArtUri = song.albumArtUriString,
+                            albumScheme = activeCardScheme,
+                            isCardDark = isCardDark,
                         )
                     }
 
@@ -1236,92 +1103,80 @@ private fun ShareableCard(
                     }
                 }
             } else {
-                // ── LYRICS PANEL ─────────────────────────────────────────────
-                val containerColor = if (useSolidLyricsCard) {
-                    lightScheme.surfaceContainerHigh
-                } else {
-                    Color.White.copy(alpha = 0.18f)
-                }
-                val borderColor = if (useSolidLyricsCard) {
-                    Color.White.copy(alpha = 0.25f)
-                } else {
-                    Color.White.copy(alpha = 0.18f)
-                }
-                val borderStrokeWidth = 1.dp
+                // ── LYRICS MINI CARD (FullPlayer Lyrics Sheet Colors + Gaussian Blur) ──
+                val sheetColors = remember(activeCardScheme) { lyricsSheetColors(activeCardScheme) }
+                val cardShapeInner = remember { AbsoluteSmoothCornerShape(18.dp, 60) }
+                val cardStrokeColor = (if (isBlurEnabled && isCardDark) Color.White else sheetColors.content)
+                    .copy(alpha = 0.16f)
 
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(0.92f)
+                        .fillMaxWidth(0.84f)
+                        .aspectRatio(0.78f)
                         .shadow(
-                            elevation = if (useSolidLyricsCard) 20.dp else 0.dp,
-                            shape = RoundedCornerShape(18.dp),
-                            ambientColor = Color.Black.copy(alpha = 0.4f),
-                            spotColor = primaryColor.copy(alpha = 0.4f)
+                            elevation = 8.dp,
+                            shape = cardShapeInner,
+                            ambientColor = Color.Black.copy(alpha = 0.35f),
+                            spotColor = sheetColors.accent.copy(alpha = 0.35f)
                         )
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(containerColor)
-                        .border(
-                            width = borderStrokeWidth,
-                            color = borderColor,
-                            shape = RoundedCornerShape(18.dp)
-                        )
-                        .padding(16.dp)
+                        .clip(cardShapeInner)
+                        .background(sheetColors.container)
+                        .border(width = 1.dp, color = cardStrokeColor, shape = cardShapeInner)
                 ) {
-                    LyricsGlassPanel(
+                    if (isBlurEnabled) {
+                        MiniCardAtmosphereBackdrop(
+                            albumArtUri = song.albumArtUriString,
+                            albumScheme = activeCardScheme,
+                            isCardDark = isCardDark,
+                        )
+                    }
+
+                    LyricsMiniCard(
                         song = song,
                         selectedLyrics = selectedLyrics,
-                        isSolid = useSolidLyricsCard,
-                        lightScheme = lightScheme
+                        sheetColors = sheetColors,
+                        useAtmosphericBlur = isBlurEnabled,
+                        isCardDark = isCardDark,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp, vertical = 12.dp)
                     )
                 }
 
                 Spacer(Modifier.height(12.dp))
 
-                // ── PixelMusic pill, under the lyrics panel (v1.6) ──────────────
+                // ── PixelMusic pill, under the lyrics panel ─────────────────────
                 val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                        .clickable {
+                            try { uriHandler.openUri(GITHUB_LINK) } catch (_: Exception) { }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
-                            .clickable {
-                                try { uriHandler.openUri(GITHUB_LINK) } catch (_: Exception) { }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Link,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(
-                            text = "PixelMusic",
-                            fontFamily = GoogleSansRounded,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = Color.White
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.7f),
-                            modifier = Modifier.size(13.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
+                    )
                     Text(
-                        text = "pixelmusic.me",
+                        text = "PixelMusic",
                         fontFamily = GoogleSansRounded,
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 8.sp,
-                        color = Color.White.copy(alpha = 0.38f),
-                        textAlign = TextAlign.Center
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        color = Color.White
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.7f),
+                        modifier = Modifier.size(13.dp)
                     )
                 }
             }
@@ -1607,181 +1462,190 @@ private fun SongMiniCard(
 
 // ────────────────────────────────────────────────────────────────────────────
 // Lyrics Glass Panel — content inside the frosted glass box on the lyrics card
-// Layout: thumbnail header → divider → dynamic-font lyric lines
+// ────────────────────────────────────────────────────────────────────────────
+// Shared FullPlayer Atmosphere Gaussian Blur Backdrop for Mini Cards
 // ────────────────────────────────────────────────────────────────────────────
 @Composable
-private fun LyricsGlassPanel(
+private fun BoxScope.MiniCardAtmosphereBackdrop(
+    albumArtUri: String?,
+    albumScheme: ColorScheme,
+    isCardDark: Boolean,
+) {
+    Box(
+        modifier = Modifier
+            .matchParentSize()
+            .graphicsLayer {
+                scaleX = 1.20f
+                scaleY = 1.20f
+                alpha = if (isCardDark) 0.65f else 0.45f
+            }
+            .then(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Modifier.blur(if (isCardDark) 52.dp else 60.dp)
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        AsyncImage(
+            model = ImageRequest.Builder(LocalContext.current)
+                .data(albumArtUri)
+                .size(96, 96)
+                .build(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .matchParentSize()
+            .drawBehind {
+                if (!isCardDark) {
+                    drawRect(
+                        color = albumScheme.primaryContainer.copy(alpha = 0.20f)
+                    )
+                } else {
+                    drawRect(
+                        color = Color(0xFF090D14).copy(alpha = 0.28f)
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Black.copy(alpha = 0.18f),
+                            0.35f to Color.Transparent,
+                            1.0f to Color.Transparent
+                        )
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.65f to Color.Transparent,
+                            0.82f to Color.Black.copy(alpha = 0.42f),
+                            0.92f to Color.Black.copy(alpha = 0.68f),
+                            1.0f to Color(0xFF090D13).copy(alpha = 0.82f)
+                        )
+                    )
+                }
+            }
+    )
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Lyrics Mini Card — FullPlayer Lyrics Sheet header pill + lyric lines (no controls)
+// ────────────────────────────────────────────────────────────────────────────
+@Composable
+private fun LyricsMiniCard(
     song: Song,
     selectedLyrics: List<String>,
-    isSolid: Boolean = false,
-    lightScheme: ColorScheme = LightColorScheme
+    sheetColors: LyricsSheetColors,
+    useAtmosphericBlur: Boolean,
+    isCardDark: Boolean,
+    modifier: Modifier = Modifier,
 ) {
-    val textColor = if (isSolid) lightScheme.onSurface else Color.White
-    val artistColor = if (isSolid) lightScheme.onSurfaceVariant else Color.White.copy(alpha = 0.65f)
-    val dividerColor = if (isSolid) lightScheme.outlineVariant.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.15f)
-    val activeProgressColor = if (isSolid) lightScheme.onPrimaryContainer else Color.White
-    val progressTrackColor = if (isSolid) lightScheme.onPrimaryContainer.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.22f)
+    val lyricTextColor = if (useAtmosphericBlur && isCardDark) Color.White else sheetColors.content
+    val hintColor = lyricTextColor.copy(alpha = 0.55f)
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        // Header: Capsule container with rotating Vinyl CD disc + title & artist
-        val infiniteTransition = rememberInfiniteTransition(label = "vinylSpinTransition")
-        val vinylAngle by infiniteTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 6000, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "vinylSpinAngle"
-        )
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(CircleShape)
-                .background(
-                    if (isSolid) lightScheme.surfaceContainerHigh.copy(alpha = 0.6f)
-                    else Color.White.copy(alpha = 0.12f)
-                )
-                .border(
-                    width = 1.dp,
-                    color = if (isSolid) lightScheme.outlineVariant.copy(alpha = 0.4f) else Color.White.copy(alpha = 0.18f),
-                    shape = CircleShape
-                )
-                .padding(horizontal = 10.dp, vertical = 6.dp)
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Track Info Pill (matches LyricsTrackInfo in LyricsSheet.kt, without playback controls)
+        Surface(
+            shape = CircleShape,
+            color = sheetColors.controlContainer,
+            contentColor = sheetColors.controlContent,
+            modifier = Modifier.wrapContentWidth()
         ) {
-            // Rotating Vinyl CD Capsule Disc
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .graphicsLayer { rotationZ = vinylAngle }
-                    .shadow(4.dp, CircleShape, clip = true)
-                    .clip(CircleShape)
-                    .background(Color(0xFF111111)),
-                contentAlignment = Alignment.Center
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(start = 4.dp, top = 3.dp, bottom = 3.dp, end = 10.dp)
             ) {
-                // Vinyl outer ridges
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize(0.92f)
-                        .clip(CircleShape)
-                        .border(1.dp, Color.White.copy(alpha = 0.15f), CircleShape)
-                )
-                // Center Album Artwork Label
                 SmartImage(
-                    model = song.albumArtUriString,
+                    model = song.albumArtUriString ?: R.drawable.rounded_album_24,
+                    shape = CircleShape,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .fillMaxSize(0.55f)
+                        .size(26.dp)
                         .clip(CircleShape)
                 )
-                // Center Spindle Hole
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black)
-                        .border(1.dp, Color.White.copy(alpha = 0.4f), CircleShape)
-                )
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = song.title,
-                    fontFamily = GoogleSansRounded,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    lineHeight = 15.sp,
-                    color = textColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = song.displayArtist,
-                    fontFamily = GoogleSansRounded,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 9.sp,
-                    lineHeight = 12.sp,
-                    color = artistColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider(
-            color = dividerColor,
-            thickness = 1.dp
-        )
-        Spacer(Modifier.height(14.dp))
-
-        // Lyric lines — dynamic font size shrinks as more lines are selected
-        if (selectedLyrics.isEmpty()) {
-            Text(
-                text = stringResource(R.string.share_select_lyrics_hint),
-                fontFamily = GoogleSansRounded,
-                fontWeight = FontWeight.Medium,
-                fontSize = 13.sp,
-                color = textColor.copy(alpha = 0.38f),
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 20.dp)
-            )
-        } else {
-            val fontSize = when (selectedLyrics.size) {
-                1    -> 22.sp
-                2    -> 18.sp
-                3    -> 15.sp
-                4    -> 13.sp
-                else -> 11.sp
-            }
-            val lineHeight = when (selectedLyrics.size) {
-                1    -> 28.sp
-                2    -> 24.sp
-                3    -> 20.sp
-                4    -> 17.sp
-                else -> 15.sp
-            }
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                selectedLyrics.forEach { line ->
+                Column(modifier = Modifier.weight(1f, fill = false)) {
                     Text(
-                        text = line.replace("\"", "").replace("“", "").replace("”", "").trim(),
+                        text = song.title,
                         fontFamily = GoogleSansRounded,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = fontSize,
-                        lineHeight = lineHeight,
-                        color = textColor,
-                        textAlign = TextAlign.Start,
-                        modifier = Modifier.fillMaxWidth()
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.5.sp,
+                        lineHeight = 12.5.sp,
+                        color = sheetColors.controlContent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = song.displayArtist,
+                        fontFamily = GoogleSansRounded,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 8.5.sp,
+                        lineHeight = 10.5.sp,
+                        color = sheetColors.controlContent.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(18.dp))
-
-        // Premium Progress Bar
+        // Lyric lines — adapt font size and spacing to fit inside the fixed SongMiniCard-sized frame
+        val cleanedLines = remember(selectedLyrics) {
+            selectedLyrics.map { it.replace("\"", "").replace("“", "").replace("”", "").trim() }
+        }
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(3.dp)
-                .clip(CircleShape)
-                .background(progressTrackColor)
+                .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.CenterStart
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.42f)
-                    .fillMaxHeight()
-                    .background(activeProgressColor)
-            )
+            if (cleanedLines.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.share_select_lyrics_hint),
+                    fontFamily = GoogleSansRounded,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 12.sp,
+                    color = hintColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                val estimatedVisualLines = remember(cleanedLines) {
+                    cleanedLines.sumOf { line -> ((line.length + 22) / 23).coerceAtLeast(1) }
+                }
+                val (fontSize, lineHeight, lineSpacing) = when {
+                    estimatedVisualLines <= 2 -> Triple(17.5.sp, 22.sp, 7.dp)
+                    estimatedVisualLines <= 4 -> Triple(14.5.sp, 18.5.sp, 6.dp)
+                    estimatedVisualLines <= 6 -> Triple(12.sp, 15.5.sp, 5.dp)
+                    estimatedVisualLines <= 9 -> Triple(10.sp, 13.sp, 4.dp)
+                    estimatedVisualLines <= 13 -> Triple(8.8.sp, 11.5.sp, 3.dp)
+                    else -> Triple(7.8.sp, 10.sp, 2.5.dp)
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(lineSpacing),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    cleanedLines.forEach { line ->
+                        Text(
+                            text = line,
+                            fontFamily = GoogleSansRounded,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = fontSize,
+                            lineHeight = lineHeight,
+                            color = lyricTextColor,
+                            textAlign = TextAlign.Start,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
         }
     }
 }
