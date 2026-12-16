@@ -9,7 +9,18 @@
 package com.unshoo.pixelmusic.data.lossless
 
 import android.content.Context
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import com.unshoo.pixelmusic.data.addons.MonochromeInstancePool
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
 import com.unshoo.pixelmusic.data.lossless.applemusic.AppleMusicAudioProvider
+import com.unshoo.pixelmusic.data.lossless.constants.AppleMusicMediaUserTokenKey
 import com.unshoo.pixelmusic.data.lossless.constants.AudioSourceType
 import com.unshoo.pixelmusic.data.lossless.deezer.DeezerAudioProvider
 import com.unshoo.pixelmusic.data.lossless.pool.PoolAccountManager
@@ -18,10 +29,12 @@ import com.unshoo.pixelmusic.data.lossless.qobuz.QobuzToken
 import com.unshoo.pixelmusic.data.lossless.tidal.TidalAccountManager
 import com.unshoo.pixelmusic.data.lossless.tidal.TidalAudioProvider
 import com.unshoo.pixelmusic.data.lossless.tidal.TidalInstanceHealthManager
+import com.unshoo.pixelmusic.data.preferences.dataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
@@ -57,6 +70,10 @@ object SourceCheckService {
     /** Last verdict of the Source Pool feed probe. */
     val poolResult: StateFlow<SourceCheckResult?> = _poolResult.asStateFlow()
 
+    fun invalidate(source: AudioSourceType) {
+        _results.update { it - source }
+    }
+
     fun cachedResult(source: AudioSourceType): SourceCheckResult? = _results.value[source]
 
     suspend fun check(source: AudioSourceType, context: Context): SourceCheckResult {
@@ -68,11 +85,11 @@ object SourceCheckService {
                             status = SourceCheckStatus.READY,
                             summary = "Managed individually in Developer Options -> Addons.",
                         )
-                    AudioSourceType.MONOCHROME -> checkMonochrome()
+                    AudioSourceType.MONOCHROME -> checkMonochrome(context)
                     AudioSourceType.TIDAL -> checkTidal(context)
                     AudioSourceType.QOBUZ -> checkQobuz(context)
                     AudioSourceType.DEEZER -> checkDeezer(context)
-                    AudioSourceType.APPLE -> checkAppleMusic()
+                    AudioSourceType.APPLE -> checkAppleMusic(context)
                     AudioSourceType.AMAZON ->
                         SourceCheckResult(
                             status = SourceCheckStatus.UNSUPPORTED,
@@ -274,44 +291,22 @@ object SourceCheckService {
         }
     }
 
-    private suspend fun checkAppleMusic(): SourceCheckResult {
-        val mediaToken = AppleMusicAudioProvider.mediaUserToken()
+    private suspend fun checkAppleMusic(context: Context): SourceCheckResult {
+        // A working pool account says nothing about the user's own sign-in.
+        val mediaToken = context.dataStore.data.first()[AppleMusicMediaUserTokenKey]?.takeIf { it.isNotBlank() }
+            ?: return SourceCheckResult(SourceCheckStatus.NOT_CONFIGURED, "Sign in to check your Apple Music account.")
         val devToken = AppleMusicAudioProvider.devToken()
-        if (mediaToken == null || devToken == null) {
-            val missing =
-                buildList {
-                    if (devToken == null) add("dev (Bearer) token")
-                    if (mediaToken == null) add("Media-User-Token")
-                }.joinToString(" and ")
-            val pool = PoolAccountManager.appleMusicAccounts()
-            if (pool.isNotEmpty()) {
-                return SourceCheckResult(
-                    status = SourceCheckStatus.DEGRADED,
-                    summary = "Signed in via the Source Pool (%d shared Apple Music account%s), but ".format(
-                        pool.size,
-                        if (pool.size == 1) "" else "s",
-                    ) +
-                        "playback also needs a developer token and none is set. Sign in once via " +
-                        "Sign in with Apple Music (web) — it fetches both tokens automatically.",
-                )
-            }
-            return SourceCheckResult(
-                status = SourceCheckStatus.NOT_CONFIGURED,
-                summary = "No $missing. Sign in via Sign in with Apple Music (web) " +
-                    "— the token pair is fetched automatically — or paste the tokens below.",
+            ?: return SourceCheckResult(SourceCheckStatus.NOT_CONFIGURED, "Sign in again to refresh Apple Music.")
+        val check = AppleMusicAudioProvider.checkStorefront(mediaToken, devToken)
+        return when {
+            check.id != null -> SourceCheckResult(
+                SourceCheckStatus.READY, "Apple Music verified · ${check.id.uppercase()} storefront",
             )
-        }
-        return runCatching {
-            val storefront = AppleMusicAudioProvider.resolveStorefront()
-            SourceCheckResult(
-                status = SourceCheckStatus.READY,
-                summary = "Apple Music reachable — storefront '$storefront' resolved from your token.",
+            check.rejected -> SourceCheckResult(
+                SourceCheckStatus.DEGRADED, "Apple Music rejected this session. Sign in again.",
             )
-        }.getOrElse {
-            SourceCheckResult(
-                status = SourceCheckStatus.UNREACHABLE,
-                summary = "Token present but the API rejected it (${it.message}). Sign in again — " +
-                    "a fresh token pair is fetched automatically.",
+            else -> SourceCheckResult(
+                SourceCheckStatus.UNREACHABLE, "Could not reach Apple Music. Try again later.",
             )
         }
     }
@@ -378,35 +373,62 @@ object SourceCheckService {
         }
     }
 
-    private fun checkMonochrome(): SourceCheckResult {
-        val start = System.currentTimeMillis()
+    private suspend fun checkMonochrome(context: Context): SourceCheckResult {
+        val custom = LosslessStreamResolver.readSettings(context).monochromeInstances.joinToString("\n")
+        var problem = "Could not find the song on the configured servers."
         return try {
-            val stream = com.unshoo.pixelmusic.data.addons.MonochromeInstancePool.resolve(
-                httpClient = LosslessStreamResolver.httpClient,
-                title = "Get Lucky",
-                artists = listOf("Daft Punk"),
-                album = null,
-                durationMs = null,
-            )
-            val latency = System.currentTimeMillis() - start
-            if (stream != null) {
-                LosslessStreamResolver.markMonochromeUp()
-                SourceCheckResult(
-                    status = SourceCheckStatus.READY,
-                    summary = "Monochrome pool answered in ${latency} ms · Ready [${stream.label}].",
+            val stream = runInterruptible(Dispatchers.IO) {
+                MonochromeInstancePool.resolve(
+                    httpClient = LosslessStreamResolver.httpClient,
+                    title = "Never Fold",
+                    artists = listOf("Sidhu Moose Wala"),
+                    album = null,
+                    durationMs = null,
+                    testing = true,
+                    customInstancesRaw = custom,
+                    report = { problem = it },
                 )
-            } else {
-                SourceCheckResult(
-                    status = SourceCheckStatus.DEGRADED,
-                    summary = "Monochrome instances reached (${latency} ms) but returned no stream.",
-                )
-            }
-        } catch (e: Exception) {
-            LosslessStreamResolver.markMonochromeDown()
+            } ?: return SourceCheckResult(SourceCheckStatus.DEGRADED, problem)
+
+            val recording = listOfNotNull(stream.matchedTitle, stream.matchedArtist).joinToString(" · ")
+            val quality = "${stream.label} · ${stream.bitDepth}-bit / ${stream.sampleRate?.div(1000.0)} kHz"
+            val decoded = decodeSample(context, stream.uri)
+            if (decoded) LosslessStreamResolver.markMonochromeUp()
+            val playback = if (decoded) "Decoded 2 seconds on this device." else "Could not decode the audio on this device."
             SourceCheckResult(
-                status = SourceCheckStatus.UNREACHABLE,
-                summary = "Failed to connect to Monochrome pool: ${e.message}",
+                if (decoded) SourceCheckStatus.READY else SourceCheckStatus.DEGRADED,
+                "$recording\n$quality\n$playback",
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            SourceCheckResult(SourceCheckStatus.UNREACHABLE, "Could not complete the Monochrome playback check.")
+        }
+    }
+
+    // Verify real decoding without requesting audio focus or changing the user's queue.
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private suspend fun decodeSample(context: Context, url: String): Boolean = withContext(Dispatchers.Main) {
+        val player = ExoPlayer.Builder(context.applicationContext).build()
+        try {
+            val factory = OkHttpDataSource.Factory(LosslessStreamResolver.httpClient)
+                .setUserAgent(MonochromeInstancePool.USER_AGENT)
+            val item = MediaItem.Builder().setUri(url).setMimeType(MimeTypes.AUDIO_FLAC).build()
+            player.volume = 0f
+            player.setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(item))
+            player.prepare()
+            player.play()
+            withTimeoutOrNull(18_000L) {
+                while (player.currentPosition < 2_000L) {
+                    if (player.playerError != null || player.playbackState == androidx.media3.common.Player.STATE_ENDED) {
+                        return@withTimeoutOrNull false
+                    }
+                    delay(100)
+                }
+                true
+            } ?: false
+        } finally {
+            player.release()
         }
     }
 }

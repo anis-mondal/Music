@@ -125,6 +125,7 @@ object LosslessStreamResolver {
     private const val DIRECT_STREAM_CACHE_TTL_MS = 5 * 60 * 1000L
 
     /** How long a resolved URI is considered playable by the player-side freshness checks. */
+    internal const val MONOCHROME_LINK_TTL_MS = 60_000L
     private const val URI_FRESHNESS_MS = 60 * 60 * 1000L
 
     /**
@@ -970,7 +971,7 @@ object LosslessStreamResolver {
                 val builtIn = UnifiedSourceId.builtInTypeOrNull(sourceId) ?: return@executeOrderedCandidates null
                 val trusted = isTrustedOverride && unifiedOverride == sourceId
                 val stream: DirectStream? = when (builtIn) {
-                    AudioSourceType.MONOCHROME -> resolveMonochromeStream(request, settings, trusted)
+                    AudioSourceType.MONOCHROME -> resolveMonochromeStream(request, settings, trusted, forDownload)
                     AudioSourceType.TIDAL -> resolveTidalStream(context, request, settings)
                     AudioSourceType.QOBUZ -> resolveQobuzStream(request, settings)
                     AudioSourceType.DEEZER -> resolveDeezerStream(request, settings)
@@ -1522,8 +1523,9 @@ object LosslessStreamResolver {
 
     private fun applyDirectStream(mediaId: String, stream: DirectStream): Result {
         Timber.tag(TAG).i("Using %s stream for %s: %s", stream.source, mediaId, stream.label)
+        val ttl = if (stream.source == AudioSourceType.MONOCHROME) MONOCHROME_LINK_TTL_MS else DIRECT_STREAM_CACHE_TTL_MS
         directStreamCache[sourceCacheKey(stream.source, mediaId)] =
-            CachedDirectStream(stream = stream, expiresAtMs = System.currentTimeMillis() + DIRECT_STREAM_CACHE_TTL_MS)
+            CachedDirectStream(stream = stream, expiresAtMs = System.currentTimeMillis() + ttl)
         directStreamCache.trimTo(MAX_RESOLVED_ENTRIES) { it.expiresAtMs }
         return publish(mediaId, stream, fromCache = false)
     }
@@ -1577,7 +1579,11 @@ object LosslessStreamResolver {
                 containerMimeType = detectedContainerMime,
             )
         resolvedByMediaId[mediaId] = result
-        val freshnessTtl = if (stream.source == AudioSourceType.APPLE) APPLE_HLS_FRESHNESS_MS else URI_FRESHNESS_MS
+        val freshnessTtl = when (stream.source) {
+            AudioSourceType.APPLE -> APPLE_HLS_FRESHNESS_MS
+            AudioSourceType.MONOCHROME -> MONOCHROME_LINK_TTL_MS
+            else -> URI_FRESHNESS_MS
+        }
         uriFreshness[stream.uri] = System.currentTimeMillis() + freshnessTtl
         // Oldest-resolved first; uriFreshness expires in the same order, so the two stay consistent.
         resolvedByMediaId.trimTo(MAX_RESOLVED_ENTRIES) { it.resolvedAtMs }
@@ -1629,7 +1635,8 @@ object LosslessStreamResolver {
     private suspend fun resolveMonochromeStream(
         request: Request,
         settings: SourceSettings,
-        trusted: Boolean = false,
+        trusted: Boolean,
+        forDownload: Boolean,
     ): DirectStream? {
         if (!settings.monochromeEnabled && !trusted) return null
         return try {
@@ -1640,6 +1647,8 @@ object LosslessStreamResolver {
                     artists = request.artists,
                     album = request.album,
                     durationMs = request.durationMs,
+                    isrc = request.isrc,
+                    forDownload = forDownload,
                     customInstancesRaw = settings.monochromeInstances.joinToString("\n"),
                     trustedOverride = trusted,
                 )
@@ -1653,10 +1662,10 @@ object LosslessStreamResolver {
                     lowerUri.contains(".m3u8") -> AddonTransport.HLS
                     else -> AddonTransport.PROGRESSIVE
                 }
-                if (transport != AddonTransport.PROGRESSIVE) {
+                if (stream.uri.startsWith("https://")) {
                     AddonStreamRegistry.registerStreamMetadata(
                         uri = stream.uri,
-                        headers = emptyMap(),
+                        headers = mapOf("User-Agent" to MonochromeInstancePool.USER_AGENT),
                         sourceId = "builtin:MONOCHROME",
                         addonName = "Monochrome",
                         transport = transport,
