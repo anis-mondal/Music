@@ -8,6 +8,7 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
+import com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -109,7 +110,6 @@ import com.unshoo.pixelmusic.di.AppScope
 import com.unshoo.pixelmusic.presentation.viewmodel.ListeningStatsTracker
 import com.unshoo.pixelmusic.data.remote.youtube.AutoQueueManager
 import com.unshoo.pixelmusic.data.remote.youtube.QueuePreloadManager
-import com.unshoo.pixelmusic.data.remote.youtube.ExoCache
 import com.unshoo.pixelmusic.data.remote.youtube.DatastoreRepository as YoutubeDatastoreRepository
 import kotlin.math.abs
 import java.io.ByteArrayOutputStream
@@ -160,8 +160,6 @@ class MusicService : MediaLibraryService() {
     lateinit var appScope: CoroutineScope
     @Inject
     lateinit var youtubeDatastoreRepository: YoutubeDatastoreRepository
-    @Inject
-    lateinit var exoCache: ExoCache
     @Inject
     lateinit var engagementDao: com.unshoo.pixelmusic.data.database.EngagementDao
 
@@ -602,7 +600,7 @@ class MusicService : MediaLibraryService() {
 
         // Attach YouTube radio-mode auto-queue and stream-URL preloader immediately
         AutoQueueManager.attach({ engine.masterPlayer }, this@MusicService, youtubeDatastoreRepository, serviceScope, musicDao, engagementDao, engine::forceRefreshQueueSnapshot, userPreferencesRepository)
-        QueuePreloadManager.attach(engine.masterPlayer, this@MusicService, youtubeDatastoreRepository, serviceScope, exoCache, engine)
+        QueuePreloadManager.attach(engine.masterPlayer, this@MusicService, youtubeDatastoreRepository, serviceScope, engine)
 
         serviceScope.launch {
             controller.initialize()
@@ -1803,6 +1801,7 @@ class MusicService : MediaLibraryService() {
     }
 
     // Prevent infinite re-resolve loops on permanent stream failures.
+    private val maxStreamRecoveries = 3
     private var streamRecoveryAttempts = 0
     private var lastStreamRecoveryMediaId: String? = null
 
@@ -2088,12 +2087,15 @@ class MusicService : MediaLibraryService() {
             val effectiveResolvedUri = httpFailingUri
                 ?: currentUri?.let { engine.peekResolvedPlaybackUri(it) }
                 ?: currentUri
-            fun isLosslessOrMonochromeUri(uriStr: String?): Boolean =
-                uriStr != null && (com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.isLosslessUri(uriStr) ||
-                    uriStr.contains("monochrome.st/track/", ignoreCase = true))
             fun isMonochromeUri(uriStr: String?): Boolean =
-                uriStr != null && (uriStr.startsWith("monochrome://") ||
-                    uriStr.contains("monochrome.st/track/", ignoreCase = true))
+                uriStr != null && LosslessStreamResolver.isMonochromeStream(uriStr)
+            fun isLosslessOrMonochromeUri(uriStr: String?): Boolean =
+                LosslessStreamResolver.isLosslessUri(uriStr) || isMonochromeUri(uriStr)
+            val failedSaavn = effectiveResolvedUri?.let {
+                com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.isSaavnUrl(it)
+            } == true && currentItem?.let(engine::youtubeIdOf)?.let {
+                com.unshoo.pixelmusic.data.addons.UnifiedSourceId.MONOCHROME in LosslessStreamResolver.failedSources(it)
+            } == true
             // Lossless-source streams (Tidal/Qobuz/Deezer CDN links, deezer://, tidal-dash://,
             // flattened Apple files) expire or get evicted; they recover through the same
             // youtube:// re-resolve path, with the resolver's cached decision dropped first.
@@ -2154,9 +2156,12 @@ class MusicService : MediaLibraryService() {
                     com.unshoo.pixelmusic.data.service.player.StreamChoice.forget(youtubeVideoId)
                     // Always purge failing stream cache immediately so retry resolves a fresh working stream
                     com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.invalidateStreamCache(youtubeVideoId)
+                    if (failedSaavn) {
+                        LosslessStreamResolver.excludeSaavnFallback(youtubeVideoId)
+                    }
                     if (isLosslessStream) {
                         val reasonSuffix = httpStatusCode?.let { " HTTP $it" }.orEmpty()
-                        if (player.currentPosition > 3_000L) {
+                        if (!isMonochrome && player.currentPosition > 3_000L) {
                             // Mid-song: fall back to YouTube right away instead of resolving and
                             // buffering another lossless source while the song sits stopped.
                             com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver.markFailedForTrack(youtubeVideoId)
@@ -2196,9 +2201,8 @@ class MusicService : MediaLibraryService() {
                         if (!stillRecoveringCurrentItem()) return@launch
                         val position = player.currentPosition.coerceAtLeast(0L)
                         val isMidTrack = position > 3_000L
-                        val maxAttempts = if (isMidTrack) 6 else 3
 
-                        if (!isLosslessStream && mediaId != null && mediaId == losslessFallbackMediaId) {
+                        if (!isLosslessStream && !failedSaavn && mediaId != null && mediaId == losslessFallbackMediaId) {
                             // Lossless already failed for this song and now its fallback failed too.
                             Timber.tag(TAG).w("Fallback stream also failed for %s; skipping to next track", mediaId)
                             withContext(Dispatchers.Main.immediate) {
@@ -2220,7 +2224,7 @@ class MusicService : MediaLibraryService() {
                             return@launch
                         }
 
-                        if (streamRecoveryAttempts >= maxAttempts) {
+                        if (streamRecoveryAttempts >= maxStreamRecoveries) {
                             Timber.tag(TAG).w("Stream recovery exhausted for %s (midTrack=%b); handling gracefully", mediaId, isMidTrack)
                             withContext(Dispatchers.Main.immediate) {
                                 streamRecoveryAttempts = 0
@@ -2241,12 +2245,7 @@ class MusicService : MediaLibraryService() {
                         val rawIsSaavn = rawUriString.contains("saavncdn.com") || rawUriString.contains("jiosaavn.com") ||
                             failedUriForSource.contains("saavncdn.com") || failedUriForSource.contains("jiosaavn.com")
                         val rawNeedsSourceReset = rawUriString.contains("googlevideo.com") || rawIsLossless || rawIsSaavn
-                        val ytVideoId = rawItem.mediaId
-                            .takeIf { it.startsWith("youtube_") }
-                            ?.removePrefix("youtube_")
-                            ?: rawItem.mediaId.takeIf {
-                                rawNeedsSourceReset && it.length == 11 && !it.all(Char::isDigit)
-                            }
+                        val ytVideoId = engine.youtubeIdOf(rawItem)
 
                         if (!ytVideoId.isNullOrBlank() && !isLosslessStream && !rawIsSaavn) {
                             com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.markStreamStalledOrThrottled(ytVideoId)
@@ -2298,9 +2297,8 @@ class MusicService : MediaLibraryService() {
                             try {
                                 val position = player.currentPosition.coerceAtLeast(0L)
                                 val isMidTrack = position > 3_000L
-                                val maxAttempts = if (isMidTrack) 5 else 2
                                 val fallbackFailed = isLosslessStream || mediaId == losslessFallbackMediaId
-                                if (streamRecoveryAttempts >= maxAttempts || fallbackFailed) {
+                                if (streamRecoveryAttempts >= maxStreamRecoveries || fallbackFailed) {
                                     Timber.tag(TAG).w("Recovery exhausted after $streamRecoveryAttempts attempts (midTrack=%b, fallbackFailed=%b); skipping", isMidTrack, fallbackFailed)
                                     streamRecoveryAttempts = 0
                                     lastStreamRecoveryMediaId = null

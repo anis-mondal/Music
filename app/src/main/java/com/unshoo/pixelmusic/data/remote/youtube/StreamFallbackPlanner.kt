@@ -37,7 +37,6 @@ object StreamFallbackPlanner {
         val effectiveQuality: StreamingAudioQuality,
         val userConfiguredQuality: StreamingAudioQuality,
         val preferLowFirst: Boolean,
-        val allowLosslessPreload: Boolean,
         val isOnline: Boolean,
         val unifiedSongOverride: String?,
         val unifiedOrder: List<String>,
@@ -53,7 +52,7 @@ object StreamFallbackPlanner {
         val forceSaavn: Boolean,
     )
 
-    private const val LOSSLESS_UNAVAILABLE_TTL_MS = 10 * 60_000L
+    private const val LOSSLESS_UNAVAILABLE_TTL_MS = 30_000L
 
     private val resolutionTierByCacheKey = ConcurrentHashMap<String, ResolutionTier>()
     private val losslessUnavailableUntilMs = ConcurrentHashMap<String, Long>()
@@ -69,19 +68,9 @@ object StreamFallbackPlanner {
         val youtubeBeforeSaavn = ytIdx >= 0 && saavnIdx >= 0 && ytIdx < saavnIdx
         val forceYoutubeOnly = forceYoutubeOverride || (overrideId == null && youtubeBeforeSaavn)
 
-        val explicitLowData = input.userConfiguredQuality == StreamingAudioQuality.LOW
-        val allowLosslessForNext = !explicitLowData && (
-            input.allowLosslessPreload ||
-                input.userConfiguredQuality == StreamingAudioQuality.HIGH ||
-                input.userConfiguredQuality == StreamingAudioQuality.AUTO
-            )
-
-        val canUseLosslessByPolicy = when {
-            hasLosslessOverride -> true
-            !input.isOnline -> false
-            input.isNextInQueue -> allowLosslessForNext
-            else -> !input.preferLowFirst
-        }
+        // AUTO adapts the fallback bitrate without skipping the user's provider order.
+        val canUseLosslessByPolicy = hasLosslessOverride ||
+            (input.isOnline && input.userConfiguredQuality.prefersLossless)
 
         val tryLossless = input.allowLossless &&
             input.losslessEnabled &&
@@ -96,7 +85,7 @@ object StreamFallbackPlanner {
             forceYoutubeOnly -> false
             !input.isOnline -> false
             !input.saavnEnabled -> false
-            input.isNextInQueue -> true
+            input.isNextInQueue || input.userConfiguredQuality == StreamingAudioQuality.AUTO -> true
             else -> !input.preferLowFirst && input.effectiveQuality != StreamingAudioQuality.LOW
         }
 
@@ -147,13 +136,14 @@ object StreamFallbackPlanner {
         isCachedSaavn: Boolean,
         plan: FallbackPlan,
     ): Boolean {
+        // An earlier pinned request may have fallen back to YouTube without finding a match.
+        if (plan.forceSaavn && plan.trySaavn) return !isCachedSaavn
         if (cachedTier == ResolutionTier.OVERRIDE_PINNED) return false
-        if (plan.forceYoutubeOnly) return false
-        if (plan.forceSaavn) return !isCachedSaavn
 
         if (plan.tryLossless && !isCachedLossless && cachedTier != ResolutionTier.LOSSLESS_CHECKED) {
             return true
         }
+        if (plan.forceYoutubeOnly) return isCachedSaavn
         if (plan.trySaavn && !isCachedLossless && !isCachedSaavn &&
             (cachedTier == null || cachedTier == ResolutionTier.YOUTUBE_FAST_ONLY)
         ) {

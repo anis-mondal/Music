@@ -29,7 +29,6 @@ import com.unshoo.pixelmusic.data.model.PlaybackQueueSnapshot
 import com.unshoo.pixelmusic.data.model.PlaybackQueueHistoryEntry
 import com.unshoo.pixelmusic.data.model.PlaybackQueueItemSnapshot
 import android.media.MediaMetadataRetriever
-import kotlin.math.absoluteValue
 import android.util.Log
 import androidx.compose.animation.core.Animatable
 import androidx.core.content.ContextCompat
@@ -78,6 +77,8 @@ import com.unshoo.pixelmusic.data.model.Lyrics
 import com.unshoo.pixelmusic.data.model.LyricsSourcePreference
 import com.unshoo.pixelmusic.data.model.SearchFilterType
 import com.unshoo.pixelmusic.data.model.Song
+import com.unshoo.pixelmusic.data.addons.UnifiedSourceId
+import com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver
 import com.unshoo.pixelmusic.data.model.StorageFilter
 import com.unshoo.pixelmusic.data.model.SortOption
 import com.unshoo.pixelmusic.data.model.toLibraryTabIdOrNull
@@ -501,16 +502,34 @@ class PlayerViewModel @Inject constructor(
                 }
             }
 
-            // No longer refreshing artwork on every completed Telegram download: that fired for
-            // the audio file and prefetched tracks too, wiping the cover from cache each time and
-            // making the mini player flicker. artworkUpdated already signals real art changes.
+            launch {
+                var lastPreference: Boolean? = null
+                userPreferencesRepository.telegramUseOnlineAlbumArtFlow.collect { online ->
+                    val song = playbackStateHolder.stablePlayerState.value.currentSong
+                    val uri = song?.albumArtUriString?.substringBefore('?')
+                    if (lastPreference != null && uri?.startsWith("telegram_art://") == true) {
+                        refreshedTelegramArt.clear()
+                        refreshArtwork(uri, force = true)
+                    }
+                    lastPreference = online
+                }
+            }
+            launch {
+                telegramRepository.songFileUpdated.collect { id ->
+                    // Re-check embedded tags when this track finishes downloading.
+                    val uri = "telegram_art://" + id.replace('_', '/')
+                    if (playbackStateHolder.stablePlayerState.value.currentSong?.albumArtUriString?.substringBefore('?') == uri &&
+                        !userPreferencesRepository.telegramUseOnlineAlbumArtFlow.first()
+                    ) refreshArtwork(uri, force = true)
+                }
+            }
         }
     }
 
     /** Telegram covers already refreshed this session; each is refreshed at most once. */
     private val refreshedTelegramArt = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
-    private suspend fun refreshArtwork(updatedArtUri: String) {
+    private suspend fun refreshArtwork(updatedArtUri: String, force: Boolean = false) {
         val currentState = playbackStateHolder.stablePlayerState.value
         val currentSong = currentState.currentSong
         // Check if it matches, ignoring query params for comparison
@@ -523,10 +542,11 @@ class PlayerViewModel @Inject constructor(
         // gets exactly one swap-in (its own one-shot key); other upgrades (TDLib thumbnail) are
         // ignored once the YT cover exists, so the art changes at most once and never flickers.
         val artKey = updatedUriClean.removePrefix("telegram_art://").replace('/', '_')
-        val hasYtmCover = java.io.File(context.cacheDir, "telegram_ytm_art_${artKey}.jpg").let { it.exists() && it.length() > 0 }
+        val hasYtmCover = userPreferencesRepository.telegramUseOnlineAlbumArtFlow.first() &&
+            java.io.File(context.cacheDir, "telegram_ytm_art_${artKey}.jpg").let { it.exists() && it.length() > 0 }
         val refreshKey = if (hasYtmCover) "ytm:$updatedUriClean" else updatedUriClean
-        if (!hasYtmCover && refreshedTelegramArt.contains("ytm:$updatedUriClean")) return
-        if (currentUriClean == updatedUriClean && refreshedTelegramArt.add(refreshKey)) {
+        if (!force && !hasYtmCover && refreshedTelegramArt.contains("ytm:$updatedUriClean")) return
+        if (currentUriClean == updatedUriClean && (force || refreshedTelegramArt.add(refreshKey))) {
             Timber.d("PlayerViewModel: Embedded art updated for current song, forcing refresh")
             
             // 1. Invalidate Coil cache for the BASE uri (without params)
@@ -542,9 +562,6 @@ class PlayerViewModel @Inject constructor(
             // Remove from Disk Cache
             context.imageLoader.diskCache?.remove(baseUri)
 
-            // 2. Extract Colors (using base URI)
-            themeStateHolder.extractAndGenerateColorScheme(updatedArtUri.toUri(), updatedArtUri, isPreload = false)
-            
             // 3. FORCE UI REFRESH by updating the URI with a version timestamp
             // This forces SmartImage to see a "new" model and reload.
             // We keep the quality param if it exists, or add a version param.
@@ -554,12 +571,12 @@ class PlayerViewModel @Inject constructor(
                 "$updatedArtUri?v=${System.currentTimeMillis()}"
             }
             
-            val updatedSong = currentSong.copy(albumArtUriString = newUri)
-            
-            // Update State
             playbackStateHolder.updateStablePlayerState { state ->
-                state.copy(currentSong = updatedSong)
+                val playing = state.currentSong
+                if (playing?.id == currentSong.id) state.copy(currentSong = playing.copy(albumArtUriString = newUri))
+                else state
             }
+            themeStateHolder.extractAndGenerateColorScheme(newUri.toUri(), newUri, isPreload = false)
         }
     }
 
@@ -5028,6 +5045,8 @@ class PlayerViewModel @Inject constructor(
             isAtmos = isDolbyAtmos,
         )
 
+    private var sourceSwitchJob: Job? = null
+
     /**
      * Switches or pins [song] to a specific Addon or built-in source (`addon:<id>`, `builtin:<TYPE>`,
      * or `null` for Automatic Unified Chain) and hot-reloads the active player item in place while
@@ -5039,61 +5058,89 @@ class PlayerViewModel @Inject constructor(
         onPlayIfNotActive: (() -> Unit)? = null,
     ) {
         val videoId = song.youtubeId?.takeIf { it.isNotBlank() }
-            ?: song.contentUriString.substringAfter("youtube://").takeIf { it.isNotBlank() && !it.startsWith("http") }
+            ?: song.contentUriString.takeIf { it.startsWith("youtube://") }?.removePrefix("youtube://")
             ?: song.id.removePrefix("youtube_")
         if (videoId.isBlank()) return
 
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                com.unshoo.pixelmusic.data.lossless.LosslessStreamResolver
-                    .setUnifiedSongSourceOverride(context, videoId, unifiedSourceId)
-                com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.invalidateStreamCache(videoId)
-                com.unshoo.pixelmusic.data.service.player.StreamChoice.forget(videoId)
+        sourceSwitchJob?.cancel()
+        sourceSwitchJob = viewModelScope.launch {
+            val controller = mediaController
+            val master = dualPlayerEngine.masterPlayer
+            val activeIdx = master.currentMediaItemIndex
+            val item = master.currentMediaItem
+            val active = controller != null && item != null && activeIdx != C.INDEX_UNSET &&
+                (dualPlayerEngine.youtubeIdOf(item) == videoId || item.mediaId == song.id ||
+                    item.mediaId.removePrefix("youtube_").removePrefix("monochrome_") == videoId)
+            val explicit = active && unifiedSourceId != null &&
+                unifiedSourceId != UnifiedSourceId.YOUTUBE
+
+            // Keep the current stream pinned until a replacement passes the recording checks.
+            fun invalidatePrevious() {
                 dualPlayerEngine.invalidateResolvedUri("youtube://$videoId")
                 dualPlayerEngine.invalidateResolvedUri(videoId)
             }
-
-            val controller = mediaController
-            val master = dualPlayerEngine.masterPlayer
-            val activeIdx = controller?.currentMediaItemIndex ?: C.INDEX_UNSET
-            val currentItem = if (controller != null && activeIdx != C.INDEX_UNSET && activeIdx < master.mediaItemCount) {
-                runCatching { master.getMediaItemAt(activeIdx) }.getOrNull()
-            } else {
-                null
+            if (!explicit) {
+                invalidatePrevious()
+                withContext(Dispatchers.IO) {
+                    LosslessStreamResolver.setUnifiedSongSourceOverride(context, videoId, unifiedSourceId)
+                }
             }
-            val currentCleanId = currentItem?.mediaId?.removePrefix("youtube_")?.removePrefix("monochrome_")
-            val isCurrentlyActive = currentItem != null &&
-                (currentCleanId == videoId || currentItem.mediaId == song.id)
-
-            if (!isCurrentlyActive || controller == null) {
+            if (!active) {
                 onPlayIfNotActive?.invoke()
                 return@launch
             }
 
-            val savedPos = controller.currentPosition.coerceAtLeast(0L)
-            val wasPlaying = controller.playWhenReady || controller.isPlaying
-            currentItem.localConfiguration?.uri?.toString()?.let { dualPlayerEngine.invalidateResolvedUri(it) }
-
-            val baseItem = currentItem.buildUpon()
-                .setUri(Uri.parse("youtube://$videoId"))
-                .setMimeType(null)
-                .setCustomCacheKey(null)
-                .build()
-
-            val reResolved = withContext(Dispatchers.IO) {
-                runCatching { dualPlayerEngine.preResolveForPlayback(baseItem) }.getOrDefault(baseItem)
+            val selected = if (explicit) {
+                val request = LosslessStreamResolver.Request(
+                    mediaId = videoId,
+                    title = song.title,
+                    artists = (listOf(song.primaryArtist.name) + song.artists.map { it.name })
+                        .filter { it.isNotBlank() }.distinct().ifEmpty { listOf(song.artist) },
+                    album = song.album.takeIf { it.isNotBlank() },
+                    durationMs = song.duration.takeIf { it > 0L },
+                )
+                if (unifiedSourceId == UnifiedSourceId.JIOSAAVN) {
+                    com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.selectedSaavnStream(context, request)
+                } else {
+                    LosslessStreamResolver.resolve(context, request, manualSource = unifiedSourceId)
+                }
+            } else null
+            fun stillActive() = master === dualPlayerEngine.masterPlayer &&
+                master.currentMediaItemIndex == activeIdx && master.currentMediaItem?.mediaId == item.mediaId
+            if (!stillActive()) return@launch
+            if (explicit && selected == null) {
+                sendToast(context.getString(com.unshoo.pixelmusic.R.string.module_switch_failed))
+                return@launch
             }
-
-            withContext(Dispatchers.Main.immediate) {
-                if (activeIdx in 0 until master.mediaItemCount) {
-                    master.replaceMediaItem(activeIdx, reResolved)
-                    controller.prepare()
-                    controller.seekTo(activeIdx, savedPos)
-                    controller.playWhenReady = wasPlaying
-                    if (wasPlaying) controller.play()
-                    refreshPlaybackAudioMetadata(controller)
+            if (explicit) invalidatePrevious()
+            item.localConfiguration?.uri?.toString()?.let { dualPlayerEngine.invalidateResolvedUri(it) }
+            val replacement = if (selected != null) {
+                if (unifiedSourceId == UnifiedSourceId.JIOSAAVN) {
+                    LosslessStreamResolver.setUnifiedSongSourceOverride(context, videoId, unifiedSourceId)
+                    LosslessStreamResolver.markUriFresh(selected.uri, 2 * 60 * 60 * 1000L)
+                }
+                dualPlayerEngine.selectedStreamItem(item, selected)
+            } else {
+                val base = item.buildUpon()
+                    .setUri(Uri.parse("youtube://$videoId"))
+                    .setMimeType(null)
+                    .setDrmConfiguration(null)
+                    .setCustomCacheKey(null)
+                    .build()
+                withContext(Dispatchers.IO) {
+                    runCatching { dualPlayerEngine.preResolveForPlayback(base) }.getOrDefault(base)
                 }
             }
+
+            // Read these after verification so playback does not rewind or undo a pause.
+            if (!stillActive()) return@launch
+            val position = master.currentPosition.coerceAtLeast(0L)
+            val playWhenReady = master.playWhenReady
+            master.replaceMediaItem(activeIdx, replacement)
+            master.seekTo(activeIdx, position)
+            master.prepare()
+            master.playWhenReady = playWhenReady
+            refreshPlaybackAudioMetadata(controller)
         }
     }
 
@@ -5644,37 +5691,6 @@ class PlayerViewModel @Inject constructor(
                                 themeStateHolder.extractAndGenerateColorScheme(uri, currentUri)
                             }
                             loadLyricsForCurrentSong()
-
-                            val youtubeId = currentSongValue.youtubeId
-                            if (youtubeId != null && currentSongValue.path.isBlank()) {
-                                viewModelScope.launch(Dispatchers.IO) {
-                                    try {
-                                        val ytSong = com.unshoo.pixelmusic.data.model.youtube.Song(
-                                            youtubeId = youtubeId,
-                                            title = currentSongValue.title,
-                                            artist = currentSongValue.artist,
-                                            album = currentSongValue.album,
-                                            duration = if (currentSongValue.duration > 0) (currentSongValue.duration / 1000).toString() else "",
-                                            thumbnailHref = currentSongValue.albumArtUriString ?: ""
-                                        )
-                                        val url = com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.getSongPlayerUrl(context, ytSong)
-                                        com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.streamUrlLruCache.put("${youtubeId}_high", url)
-
-                                        val cachingEnabled = userPreferencesRepository.cacheMostPlayedSongsOfflineFlow.first() || userPreferencesRepository.cacheLikedSongsOfflineFlow.first()
-                                        if (cachingEnabled && connectivityStateHolder.isMeteredNetwork.value == false) {
-                                            val audioPath = com.unshoo.pixelmusic.data.remote.youtube.DownloadHelper.downloadAudio(context, ytSong)
-                                            if (audioPath != null) {
-                                                val ytDb = com.unshoo.pixelmusic.data.database.youtube.AppDatabase.getInstance(context)
-                                                ytDb.songRepository().updateAudioPath(youtubeId, audioPath)
-
-                                                val mainId = -(15_000_000_000_000L + youtubeId.hashCode().toLong().absoluteValue)
-                                                musicRepository.updateSongFilePath(mainId, audioPath)
-                                            }
-                                        }
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            }
                         }
                     } ?: run {
                         val isPreparingCurrent = _playerUiState.value.preparingSongId != null
@@ -6311,7 +6327,9 @@ class PlayerViewModel @Inject constructor(
             if (scheme == "telegram") {
                 ensureTelegramPlaybackObserversStarted()
             }
-            dualPlayerEngine.kickBackgroundResolve(startingUri)
+            // The new queue is not installed yet. Supply the title, artist and duration
+            // now so the first lossless lookup doesn't need a metadata round trip.
+            dualPlayerEngine.kickBackgroundResolve(startingUri, buildPlaybackMediaItem(effectiveStartSong))
         }
 
         val preparedPlaybackQueue = preparePlaybackQueue(
@@ -6413,7 +6431,6 @@ class PlayerViewModel @Inject constructor(
                         }
                     }
 
-                    dualPlayerEngine.warmPlaybackNeighbors(items, startIndex)
                 }
                 directPlaybackApplyJob = applyJob
                 applyJob.join()
@@ -6465,65 +6482,6 @@ class PlayerViewModel @Inject constructor(
         youtubePlaybackHistoryJob = viewModelScope.launch(Dispatchers.IO) {
             runCatching { listeningStatsTracker.refreshMergedYoutubeHistory() }
         }
-    }
-
-    private suspend fun registerYoutubePlaybackHistory(videoId: String, playlistId: String?): Boolean {
-        suspend fun registerTracking(baseUrl: String): Boolean {
-            return unshoo.ianshulyadav.pixelmusic.innertube.YouTube.registerPlayback(
-                playlistId = playlistId,
-                playbackTracking = baseUrl,
-                videoId = videoId
-            ).onFailure { throwable ->
-                if (throwable is CancellationException) throw throwable
-                Timber.w(throwable, "Failed to register YouTube playback history for %s", videoId)
-            }.isSuccess
-        }
-
-        com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.playbackTrackingCache[videoId]?.let { cachedUrl ->
-            if (registerTracking(cachedUrl)) return true
-            com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.playbackTrackingCache.remove(videoId, cachedUrl)
-        }
-
-        // ArchiveTune-style fallback: if stream URL resolution returned from cache or local file and
-        // no tracking URL was captured, fetch a lightweight player response just for playbackTracking.
-        val trackingUrl = runCatching {
-            val signatureTimestamp = unshoo.ianshulyadav.pixelmusic.innertube.NewPipeUtils
-                .getSignatureTimestamp(videoId)
-                .getOrNull()
-            unshoo.ianshulyadav.pixelmusic.innertube.YouTube.player(
-                videoId = videoId,
-                playlistId = playlistId,
-                client = unshoo.ianshulyadav.pixelmusic.innertube.models.YouTubeClient.Companion.WEB_REMIX,
-                signatureTimestamp = signatureTimestamp,
-                setLogin = true
-            ).getOrNull()
-                ?.playbackTracking
-                ?.videostatsPlaybackUrl
-                ?.baseUrl
-        }.getOrNull()
-
-        if (!trackingUrl.isNullOrBlank()) {
-            com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.playbackTrackingCache[videoId] = trackingUrl
-            if (registerTracking(trackingUrl)) return true
-        }
-
-        // Final fallback: resolve the stream with local disabled. This path also stores playbackTracking
-        // inside YoutubeHelper when YouTube returns it.
-        runCatching {
-            val ytSong = com.unshoo.pixelmusic.data.model.youtube.Song(
-                youtubeId = videoId,
-                title = videoId,
-                artist = "",
-                thumbnailHref = ""
-            )
-            com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.getSongPlayerUrl(
-                context = context,
-                song = ytSong,
-                allowLocal = false
-            )
-        }
-        val resolvedTracking = com.unshoo.pixelmusic.data.remote.youtube.YoutubeHelper.playbackTrackingCache[videoId]
-        return !resolvedTracking.isNullOrBlank() && registerTracking(resolvedTracking)
     }
 
     private fun syncShuffleStateWithSession(enabled: Boolean) {
@@ -6763,11 +6721,6 @@ class PlayerViewModel @Inject constructor(
             }
         }
         val mediaItem = MediaItemBuilder.asManuallyQueued(buildPlaybackMediaItem(song))
-        val uri = mediaItem.localConfiguration?.uri
-        val scheme = uri?.scheme
-        if (uri != null && (scheme == "youtube" || scheme == "telegram" || scheme == "gdrive")) {
-            dualPlayerEngine.kickBackgroundResolve(uri)
-        }
         runOnMainImmediate {
             val player = dualPlayerEngine.masterPlayer
             player.addMediaItem(mediaItem)
@@ -6786,11 +6739,6 @@ class PlayerViewModel @Inject constructor(
             }
         }
         val mediaItem = MediaItemBuilder.asManuallyQueued(buildPlaybackMediaItem(song))
-        val uri = mediaItem.localConfiguration?.uri
-        val scheme = uri?.scheme
-        if (uri != null && (scheme == "youtube" || scheme == "telegram" || scheme == "gdrive")) {
-            dualPlayerEngine.kickBackgroundResolve(uri)
-        }
         runOnMainImmediate {
             val player = dualPlayerEngine.masterPlayer
             val insertionIndex = if (player.currentMediaItemIndex != C.INDEX_UNSET) {

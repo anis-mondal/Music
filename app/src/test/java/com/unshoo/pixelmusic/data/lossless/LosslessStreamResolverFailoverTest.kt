@@ -1,6 +1,10 @@
 package com.unshoo.pixelmusic.data.lossless
 
 import com.unshoo.pixelmusic.data.addons.AddonHealthTracker
+import com.unshoo.pixelmusic.data.addons.UnifiedSourceId
+import io.mockk.every
+import io.mockk.mockk
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -18,7 +22,29 @@ class LosslessStreamResolverFailoverTest {
     }
 
     @Test
-    fun `monochrome 429 marks monochrome down and preserves step-down across repeated calls`() {
+    fun manualMonochromeRetryIgnoresPlayerCooldownAndDoesNotChangeAutomaticFallback() {
+        val settings = mockk<LosslessStreamResolver.SourceSettings>()
+        every { settings.losslessMasterEnabled } returns true
+        every { settings.monochromeEnabled } returns true
+        LosslessStreamResolver.markMonochromeDown()
+        assertEquals(listOf(UnifiedSourceId.MONOCHROME),
+            LosslessStreamResolver.manualCandidates(UnifiedSourceId.MONOCHROME, settings))
+        assertFalse(LosslessStreamResolver.isMonochromeUp())
+    }
+
+    @Test
+    fun disabledManualSourceNeverSubstitutesAnotherProvider() {
+        val settings = mockk<LosslessStreamResolver.SourceSettings>()
+        every { settings.losslessMasterEnabled } returns true
+        every { settings.monochromeEnabled } returns false
+        assertTrue(LosslessStreamResolver.manualCandidates(UnifiedSourceId.MONOCHROME, settings).isEmpty())
+        every { settings.monochromeEnabled } returns true
+        every { settings.losslessMasterEnabled } returns false
+        assertTrue(LosslessStreamResolver.manualCandidates(UnifiedSourceId.MONOCHROME, settings).isEmpty())
+    }
+
+    @Test
+    fun `monochrome 429 cools down only the affected host and preserves step-down across repeated calls`() {
         val videoId = "xptF3xvKmxc"
         val monoUrl = "https://tracks.monochrome.st/track/195370597835161600"
 
@@ -31,7 +57,9 @@ class LosslessStreamResolverFailoverTest {
             failingUri = monoUrl,
         )
         assertTrue(firstStepDown)
-        assertFalse(LosslessStreamResolver.isMonochromeUp())
+        assertTrue(LosslessStreamResolver.isMonochromeUp())
+        assertTrue(AddonHealthTracker.isOriginRateLimited(monoUrl))
+        assertFalse(AddonHealthTracker.isOriginRateLimited("https://conductor.monochrome.st"))
         assertFalse(LosslessStreamResolver.isFailedForTrack(videoId))
 
         // Second report from onPlayerError / failover for the same failing Monochrome URL

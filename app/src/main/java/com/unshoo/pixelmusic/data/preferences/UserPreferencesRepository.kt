@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.unshoo.pixelmusic.data.lossless.constants.LosslessStreamingEnabledKey
 import androidx.media3.common.Player
 import com.unshoo.pixelmusic.data.model.PlaybackQueueSnapshot
 import com.unshoo.pixelmusic.data.model.PlaybackQueueHistoryEntry
@@ -631,8 +632,9 @@ constructor(
         }
     }
 
-    /** Telegram songs always use online artwork when a match exists (option removed). */
-    val telegramUseOnlineAlbumArtFlow: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true)
+    val telegramUseOnlineAlbumArtFlow: Flow<Boolean> = dataStore.data.map {
+        it[PreferencesKeys.TELEGRAM_USE_ONLINE_ALBUM_ART] ?: true
+    }.distinctUntilChanged()
 
     suspend fun setTelegramUseOnlineAlbumArt(enabled: Boolean) {
         dataStore.edit { preferences ->
@@ -1361,10 +1363,22 @@ constructor(
 
     // ===== Streaming & Data Optimization =====
 
-    /** Audio quality when on WiFi. Default: HIGH (256 kbps). */
+    val losslessStreamingEnabledFlow: Flow<Boolean> = dataStore.data
+        .map { it[LosslessStreamingEnabledKey] == true }
+        .distinctUntilChanged()
+
+    // Preserve the saved choice so turning lossless back on restores it.
+    private fun Preferences.streamingQuality(key: Preferences.Key<String>): StreamingAudioQuality {
+        val quality = StreamingAudioQuality.fromName(this[key])
+        return if (quality == StreamingAudioQuality.LOSSLESS && this[LosslessStreamingEnabledKey] != true) {
+            StreamingAudioQuality.AUTO
+        } else quality
+    }
+
+    /** Audio quality when on WiFi. Defaults to Auto. */
     val streamingAudioQualityWifiFlow: Flow<StreamingAudioQuality> =
         dataStore.data.map { preferences ->
-            StreamingAudioQuality.fromName(preferences[PreferencesKeys.STREAMING_AUDIO_QUALITY_WIFI])
+            preferences.streamingQuality(PreferencesKeys.STREAMING_AUDIO_QUALITY_WIFI)
         }
 
     suspend fun setStreamingAudioQualityWifi(quality: StreamingAudioQuality) {
@@ -1372,12 +1386,10 @@ constructor(
             preferences[PreferencesKeys.STREAMING_AUDIO_QUALITY_WIFI] = quality.name
         }
     }
-    /** Audio quality when on mobile data. Default: LOW (fast start on weak networks). */
+    /** Audio quality when on mobile data. Defaults to Auto. */
     val streamingAudioQualityMobileFlow: Flow<StreamingAudioQuality> =
         dataStore.data.map { preferences ->
-            StreamingAudioQuality.fromNameOrLow(
-                preferences[PreferencesKeys.STREAMING_AUDIO_QUALITY_MOBILE]
-            )
+            preferences.streamingQuality(PreferencesKeys.STREAMING_AUDIO_QUALITY_MOBILE)
         }
 
     suspend fun setStreamingAudioQualityMobile(quality: StreamingAudioQuality) {
@@ -1386,7 +1398,7 @@ constructor(
         }
     }
 
-    /** If true, ignore metered network and stream at WiFi quality regardless. Default: false. */
+    /** If true, use at least High on metered networks. Default: false. */
     val forceHighQualityOnMobileFlow: Flow<Boolean> =
         dataStore.data.map { preferences ->
             preferences[PreferencesKeys.FORCE_HIGH_QUALITY_ON_MOBILE] ?: false
