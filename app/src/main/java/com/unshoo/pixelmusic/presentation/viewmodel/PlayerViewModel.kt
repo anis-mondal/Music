@@ -106,6 +106,7 @@ import com.unshoo.pixelmusic.data.worker.SyncManager
 import com.unshoo.pixelmusic.data.worker.YouTubeLibrarySyncManager
 import com.unshoo.pixelmusic.utils.AppReadinessSignal
 import com.unshoo.pixelmusic.utils.AppShortcutManager
+import com.unshoo.pixelmusic.utils.YouTubeIdUtils
 import com.unshoo.pixelmusic.utils.ValidatedLyricsImport
 import com.unshoo.pixelmusic.utils.QueueUtils
 import com.unshoo.pixelmusic.utils.MediaItemBuilder
@@ -962,43 +963,21 @@ class PlayerViewModel @Inject constructor(
 
         viewModelScope.launch {
             try {
-                val sortOption = playerUiState.value.currentSongSortOption
-                
-                // Logic must match effectiveStorageFilter in LibraryStateHolder
-                val baseFilter = playerUiState.value.currentStorageFilter
-                val hideLocal = playerUiState.value.hideLocalMedia
-                val isOnline = connectivityStateHolder.isOnline.value
-                val isLocalMode = userPreferencesRepository.localModeEnabledFlow.first()
-                val storageFilter = if (isLocalMode || !isOnline) {
-                    com.unshoo.pixelmusic.data.model.StorageFilter.LOCAL
-                } else if (hideLocal) {
-                    com.unshoo.pixelmusic.data.model.StorageFilter.ONLINE
-                } else {
-                    baseFilter
-                }
-
                 // A 20k-song library means both loading the ordered IDs and finding the target
                 // are linear work. Keep that work off the UI dispatcher so tapping Locate never
                 // competes with Compose layout or player callbacks.
                 val index = withContext(Dispatchers.Default) {
-                    val sortedIds = musicRepository.getSongIdsSorted(sortOption, storageFilter)
+                    val sortedIds = currentLibrarySongIds()
                     
                     val youtubeVideoId = currentSong.youtubeId
                         ?: currentSong.id.removePrefix("youtube_").takeIf { currentSong.id.startsWith("youtube_") }
                         ?: currentSong.contentUriString.removePrefix("youtube://").takeIf { currentSong.contentUriString.startsWith("youtube://") }
 
-                    val hashedYoutubeId = youtubeVideoId?.let { vid ->
-                        -(15_000_000_000_000L + vid.hashCode().toLong().let { if (it < 0L) -it else it })
-                    }
-
                     val unifiedId = currentSong.id.toLongOrNull()
-                        ?: hashedYoutubeId
+                        ?: youtubeVideoId?.let(YouTubeIdUtils::toUnifiedSongId)
                         ?: currentSong.contentUriString.takeIf { it.isNotBlank() }?.let { musicRepository.getSongIdByContentUri(it) }
 
-                    if (unifiedId != null) {
-                        val foundIndex = sortedIds.indexOf(unifiedId)
-                        if (foundIndex != -1) return@withContext foundIndex
-                    }
+                    if (unifiedId != null) return@withContext sortedIds.indexOf(unifiedId)
 
                     // Metadata fallback if ID mapping differed (e.g. cloud streams)
                     if (currentSong.title.isNotBlank()) {
@@ -1011,12 +990,11 @@ class PlayerViewModel @Inject constructor(
                         if (matched != -1) {
                             val matchedSong = cachedSongs[matched]
                             val matchedUnifiedId = matchedSong.id.toLongOrNull()
-                                ?: matchedSong.youtubeId?.let { -(15_000_000_000_000L + kotlin.math.abs(it.hashCode().toLong())) }
+                                ?: matchedSong.youtubeId?.let(YouTubeIdUtils::toUnifiedSongId)
                             if (matchedUnifiedId != null) {
                                 val idx = sortedIds.indexOf(matchedUnifiedId)
                                 if (idx != -1) return@withContext idx
                             }
-                            return@withContext matched
                         }
                     }
 
@@ -1119,10 +1097,14 @@ class PlayerViewModel @Inject constructor(
         launchLatestFullQueuePlayback(song, queueName, isVoluntaryPlay, ::getFavoriteSongsForCurrentSelection)
     }
 
-    suspend fun getSongsForCurrentLibrarySelection(): List<Song> = withContext(Dispatchers.IO) {
+    private suspend fun currentLibrarySongIds(): List<Long> {
         val sort = libraryStateHolder.currentSongSortOption.value
         val filter = libraryStateHolder.effectiveStorageFilter.first()
-        resolvePlaybackQueueFromSortedIds(musicRepository.getSongIdsSorted(sort, filter))
+        return musicRepository.getSongIdsSorted(sort, filter)
+    }
+
+    suspend fun getSongsForCurrentLibrarySelection(): List<Song> = withContext(Dispatchers.IO) {
+        resolvePlaybackQueueFromSortedIds(currentLibrarySongIds())
     }
 
     suspend fun getFavoriteSongsForCurrentSelection(): List<Song> = withContext(Dispatchers.IO) {
@@ -5597,6 +5579,17 @@ class PlayerViewModel @Inject constructor(
                 val currentId = mediaItem?.mediaId
                 if (isStaleDisplayedItem(currentId)) return
                 if (currentId == null && (playerCtrl.mediaItemCount > 0 || dualPlayerEngine.masterPlayer.currentMediaItem != null)) return
+                // Provider failover / link refresh swaps the stream of the song that is already
+                // showing. Treating it as a new song wiped lyrics, re-ran theme extraction and reset
+                // the format label and position state, which flashed the mini and full player.
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+                    dualPlayerEngine.isInPlaceSourceSwap(currentId) &&
+                    isSameSongId(currentId, playbackStateHolder.stablePlayerState.value.currentSong?.id)
+                ) {
+                    playbackStateHolder.updateStablePlayerState { it.copy(currentMediaItemIndex = playerCtrl.currentMediaItemIndex) }
+                    refreshPlaybackAudioMetadata(playerCtrl)
+                    return
+                }
                 playbackStateHolder.updateStablePlayerState { it.copy(currentMediaItemIndex = playerCtrl.currentMediaItemIndex) }
                 playbackStateHolder.onPlaybackOccurrenceTransition(currentId)
                 preparePlaybackAudioMetadataForMedia(currentId)
@@ -6559,12 +6552,12 @@ class PlayerViewModel @Inject constructor(
         }
 
         if (videoId != null && targetFavoriteState) {
-            // Optional manual behavior: only download liked songs if the user explicitly enabled it.
-            // Do not mark songs as downloaded unless the audio file actually exists.
+            // Unliking later must not leave a permanent download behind.
             val shouldCache = userPreferencesRepository.cacheLikedSongsOfflineFlow.first()
             if (shouldCache) {
                 val workRequest = OneTimeWorkRequestBuilder<SongDownloadWorker>()
                     .setInputData(workDataOf(SongDownloadWorker.SONG_KEY to videoId))
+                    .addTag(SongDownloadWorker.AUTO_CACHE_TAG)
                     .setConstraints(Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
                         .build())
@@ -6588,8 +6581,8 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             val downloadTag = playlistDownloadTag(playlistId)
             val ytDb = com.unshoo.pixelmusic.data.database.youtube.AppDatabase.getInstance(context)
-            val ytPlaylist = ytDb.playlistRepository().getPlaylistById(playlistId)
-            if (ytPlaylist != null) {
+            // The worker loads the songs. Only check the playlist row when enqueueing.
+            if (ytDb.playlistRepository().getPlaylistInfo(playlistId) != null) {
                 val workRequest = OneTimeWorkRequestBuilder<PlaylistDownloadWorker>()
                     .setInputData(
                         workDataOf(
